@@ -77,10 +77,12 @@ fun VoiceAnalysisScreen(
     }
 
     var isRecording by remember { mutableStateOf(false) }
+    var isVoiceFatigueMode by remember { mutableStateOf(false) }
     var countdown by remember { mutableIntStateOf(5) }
     var voiceSignalProgress by remember { mutableFloatStateOf(0f) }
     var recognizedText by remember { mutableStateOf("") }
     var customInputText by remember { mutableStateOf("") }
+    var isWaitingForStt by remember { mutableStateOf(false) }
 
     val recordBufferList = remember { mutableListOf<Short>() }
 
@@ -118,20 +120,33 @@ fun VoiceAnalysisScreen(
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
-                        try {
-                            recognizer.destroy()
-                        } catch (e: Exception) {}
+                        isWaitingForStt = false
+                        isRecording = false
+                        try { recognizer.destroy() } catch (_: Exception) {}
                         if (activeRecognizer == recognizer) activeRecognizer = null
                     }
                     override fun onResults(results: Bundle?) {
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        if (!matches.isNullOrEmpty()) {
-                            onResult(matches[0])
-                        }
-                        try {
-                            recognizer.destroy()
-                        } catch (e: Exception) {}
+                        val text = matches?.firstOrNull().orEmpty()
+                        if (text.isNotBlank()) onResult(text)
+                        isWaitingForStt = false
+                        isRecording = false
+                        try { recognizer.destroy() } catch (_: Exception) {}
                         if (activeRecognizer == recognizer) activeRecognizer = null
+                        if (text.isNotBlank()) {
+                            scope.launch {
+                                val resultId = withContext(Dispatchers.IO) {
+                                    val res = VoiceAnalyzer.analyzeVoiceWithText(
+                                        recognizedText = text,
+                                        audioSamples = null,
+                                        imagePath = "voice_stt_analysis.txt"
+                                    )
+                                    repository.saveResult(res)
+                                    res.id
+                                }
+                                onAnalysisComplete(resultId)
+                            }
+                        }
                     }
                     override fun onPartialResults(partialResults: Bundle?) {
                         val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -266,6 +281,26 @@ fun VoiceAnalysisScreen(
                     }
                 }
 
+                // Mode selector: separate STT speech recognition from sustained-vowel AudioRecord
+                // to prevent simultaneous MIC focus conflicts on Android.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = !isVoiceFatigueMode,
+                        onClick = { if (!isRecording) isVoiceFatigueMode = false },
+                        label = { Text("증상 말하기 (STT)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = isVoiceFatigueMode,
+                        onClick = { if (!isRecording) isVoiceFatigueMode = true },
+                        label = { Text("발성 피로도 ('아~' 4초)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
                 // Action Recording Button
                 Button(
                     onClick = {
@@ -274,73 +309,97 @@ fun VoiceAnalysisScreen(
                             return@Button
                         }
 
+                        if (!isVoiceFatigueMode) {
+                            // Mode A: Dedicated SpeechRecognizer only (no concurrent AudioRecord conflict!)
+                            isRecording = true
+                            isWaitingForStt = true
+                            recognizedText = ""
+                            startSpeechRecognition { resultText ->
+                                recognizedText = resultText
+                            }
+                            return@Button
+                        }
+
+                        // Mode B: Dedicated continuous AudioRecord for sustained-vowel Jitter/Shimmer
                         isRecording = true
-                        countdown = 5
+                        countdown = 4
                         recordBufferList.clear()
                         voiceSignalProgress = 0.2f
                         recognizedText = ""
 
-                        startSpeechRecognition { resultText ->
-                            recognizedText = resultText
-                        }
-
                         scope.launch {
-                            withContext(Dispatchers.IO) {
-                                val sampleRate = 8000
-                                val bufferSize = AudioRecord.getMinBufferSize(
+                            val recorded = withContext(Dispatchers.IO) {
+                                val preferredRate = VoiceAnalyzer.DEFAULT_SAMPLE_RATE
+                                val preferredMin = AudioRecord.getMinBufferSize(
+                                    preferredRate,
+                                    AudioFormat.CHANNEL_IN_MONO,
+                                    AudioFormat.ENCODING_PCM_16BIT
+                                )
+                                val sampleRate = if (preferredMin > 0) preferredRate else 8000
+                                val bufferSize = (if (preferredMin > 0) preferredMin else AudioRecord.getMinBufferSize(
                                     sampleRate,
                                     AudioFormat.CHANNEL_IN_MONO,
                                     AudioFormat.ENCODING_PCM_16BIT
-                                ).coerceAtLeast(1024)
+                                )).coerceAtLeast(2048)
 
-                                val audioRecord = if (ActivityCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                    AudioRecord(
-                                        MediaRecorder.AudioSource.MIC,
-                                        sampleRate,
-                                        AudioFormat.CHANNEL_IN_MONO,
-                                        AudioFormat.ENCODING_PCM_16BIT,
-                                        bufferSize
-                                    )
-                                } else { null }
+                                val localSamples = ArrayList<Short>(sampleRate * 5)
+                                val audioRecord = try {
+                                    if (ActivityCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                        AudioRecord(
+                                            MediaRecorder.AudioSource.MIC,
+                                            sampleRate,
+                                            AudioFormat.CHANNEL_IN_MONO,
+                                            AudioFormat.ENCODING_PCM_16BIT,
+                                            bufferSize * 2
+                                        )
+                                    } else { null }
+                                } catch (_: Exception) { null }
 
                                 val buffer = ShortArray(bufferSize)
+                                val durationMs = 4000L
+                                var lastUiMs = 0L
                                 try {
                                     audioRecord?.startRecording()
-
-                                    for (loop in 0 until 25) {
-                                        val read = audioRecord?.read(buffer, 0, bufferSize) ?: 0
+                                    val startMs = System.currentTimeMillis()
+                                    // Continuous capture without delay() to preserve pitch-period continuity
+                                    while (isRecording && (System.currentTimeMillis() - startMs) < durationMs) {
+                                        val read = audioRecord?.read(buffer, 0, bufferSize) ?: -1
                                         if (read > 0) {
-                                            for (i in 0 until read) {
-                                                recordBufferList.add(buffer[i])
-                                            }
-
                                             var absSum = 0f
                                             for (i in 0 until read) {
-                                                absSum += kotlin.math.abs(buffer[i].toFloat())
+                                                val s = buffer[i]
+                                                localSamples.add(s)
+                                                absSum += kotlin.math.abs(s.toFloat())
                                             }
-                                            voiceSignalProgress = (absSum / (read * 8000f)).coerceIn(0.1f, 1.0f)
-                                        }
-                                        delay(200)
-                                        if (loop % 5 == 0 && loop > 0) {
-                                            countdown--
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastUiMs >= 120L) {
+                                                lastUiMs = now
+                                                val lvl = (absSum / (read * 8000f)).coerceIn(0.1f, 1.0f)
+                                                val rem = (((durationMs - (now - startMs)) / 1000L) + 1L).toInt().coerceIn(0, 4)
+                                                withContext(Dispatchers.Main) {
+                                                    voiceSignalProgress = lvl
+                                                    countdown = rem
+                                                }
+                                            }
+                                        } else {
+                                            delay(10)
                                         }
                                     }
                                 } finally {
-                                    try {
-                                        audioRecord?.stop()
-                                    } catch (e: Exception) {}
-                                    try {
-                                        audioRecord?.release()
-                                    } catch (e: Exception) {}
+                                    try { audioRecord?.stop() } catch (_: Exception) {}
+                                    try { audioRecord?.release() } catch (_: Exception) {}
                                 }
+                                sampleRate to localSamples.toShortArray()
                             }
 
                             isRecording = false
                             val resultId = withContext(Dispatchers.IO) {
+                                val (actualRate, samples) = recorded
                                 val res = VoiceAnalyzer.analyzeVoiceWithText(
-                                    recognizedText = recognizedText,
-                                    audioSamples = recordBufferList.toShortArray(),
-                                    imagePath = "voice_ai_analysis.wav"
+                                    recognizedText = "",
+                                    audioSamples = samples,
+                                    imagePath = "voice_fatigue_analysis.wav",
+                                    sampleRate = actualRate
                                 )
                                 repository.saveResult(res)
                                 res.id
@@ -354,7 +413,12 @@ fun VoiceAnalysisScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFBBF24))
                 ) {
                     Text(
-                        text = if (isRecording) "음성 및 신호 분석 중..." else "음성 녹음 시작하기",
+                        text = when {
+                            isWaitingForStt -> "음성을 듣고 있습니다..."
+                            isRecording -> "'아~' 발성 채집 중..."
+                            isVoiceFatigueMode -> "'아~' 발성 피로도 측정 시작"
+                            else -> "음성 증상 말하기 시작"
+                        },
                         fontWeight = FontWeight.Bold,
                         color = Color.Black,
                         modifier = Modifier.padding(vertical = 6.dp)

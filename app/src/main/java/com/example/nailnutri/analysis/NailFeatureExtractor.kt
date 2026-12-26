@@ -82,7 +82,7 @@ internal data class NailFeatures(
             hasBeausLines -> "beaus_lines"
             hasLunulaAbnormality -> "lunula_abnormality"
             isDarkEdges -> "spoon_nails"
-            isPale || isLowRedness -> "spoon_nails"
+            isPale || isLowRedness -> "pale_nail_bed"
             hasWhiteSpots -> "white_spots"
             isUnevenTexture -> "vertical_ridges"
             else -> null // healthy
@@ -138,22 +138,40 @@ internal object NailFeatureExtractor {
         if (width <= 120 || height <= 120) {
             return legacyExtract(bitmap)
         }
+        return extractProduction(bitmap, isAlreadyCropped = false)
+    }
 
-        // 1. Center crop matching Android camera crop (60% width, 1.33 aspect ratio)
-        val cropW = (width * 0.6).toInt()
-        val cropH = (cropW * 1.33).toInt()
-        val cropX = (width - cropW) / 2
-        val cropY = (height - cropH) / 2
+    /**
+     * Entry point for images that have already been cropped to the nail guide box
+     * (prevents double-cropping 60% inside an already-cropped capture).
+     */
+    fun extractCropped(bitmap: Bitmap): NailFeatures {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width == 0 || height == 0) return defaultFeatures()
+        if (width <= 120 || height <= 120) {
+            return legacyExtract(bitmap)
+        }
+        return extractProduction(bitmap, isAlreadyCropped = true)
+    }
 
-        val safeX = max(0, min(cropX, width - cropW))
-        val safeY = max(0, min(cropY, height - cropH))
-        val safeW = min(cropW, width - safeX)
-        val safeH = min(cropH, height - safeY)
+    private fun extractProduction(bitmap: Bitmap, isAlreadyCropped: Boolean): NailFeatures {
+        val width = bitmap.width
+        val height = bitmap.height
 
-        val croppedBitmap = Bitmap.createBitmap(bitmap, safeX, safeY, safeW, safeH)
+        val croppedBitmap = if (isAlreadyCropped) {
+            bitmap
+        } else {
+            val cropW = (width * 0.6).toInt().coerceIn(1, width)
+            val cropH = (cropW * 1.33).toInt().coerceIn(1, height)
+            val cropX = ((width - cropW) / 2).coerceIn(0, width - cropW)
+            val cropY = ((height - cropH) / 2).coerceIn(0, height - cropH)
+            Bitmap.createBitmap(bitmap, cropX, cropY, cropW, cropH)
+        }
+
         // 2. Downsample to 150x200 via bilinear scaling to naturally filter noise
         val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, 150, 200, true)
-        if (croppedBitmap != bitmap && croppedBitmap != scaledBitmap) {
+        if (croppedBitmap !== bitmap && croppedBitmap !== scaledBitmap) {
             croppedBitmap.recycle()
         }
 
@@ -161,8 +179,46 @@ internal object NailFeatureExtractor {
         val targetHeight = 200
         val allPixels = IntArray(targetWidth * targetHeight)
         scaledBitmap.getPixels(allPixels, 0, targetWidth, 0, 0, targetWidth, targetHeight)
-        if (scaledBitmap != bitmap) {
+        if (scaledBitmap !== bitmap) {
             scaledBitmap.recycle()
+        }
+
+        // 2.5 Dampened gray-world white balance: ONLY apply when the frame actually has diverse
+        // neutral/background content. Full gray-world WB on a uniform or tightly cropped pink nail
+        // destroys the physiological redness signal we need to measure.
+        var wbRSum = 0.0; var wbGSum = 0.0; var wbBSum = 0.0; var wbCount = 0
+        var neutralCount = 0
+        for (y in 0 until targetHeight step 4) {
+            for (x in 0 until targetWidth step 4) {
+                val p = allPixels[y * targetWidth + x]
+                val r = Color.red(p); val g = Color.green(p); val b = Color.blue(p)
+                val maxC = maxOf(r, g, b)
+                val minC = minOf(r, g, b)
+                val sat = if (maxC > 0) (maxC - minC).toDouble() / maxC else 0.0
+                if (maxC in 40..240) {
+                    wbRSum += r; wbGSum += g; wbBSum += b; wbCount++
+                    if (sat < 0.12 && maxC > 90) neutralCount++
+                }
+            }
+        }
+        val neutralRatio = if (wbCount > 0) neutralCount.toDouble() / wbCount else 0.0
+        val useWB = wbCount > 30 && neutralRatio in 0.08..0.85
+        val wbR = if (useWB) wbRSum / wbCount else 128.0
+        val wbG = if (useWB) wbGSum / wbCount else 128.0
+        val wbB = if (useWB) wbBSum / wbCount else 128.0
+        val wbGray = (wbR + wbG + wbB) / 3.0
+        // Dampened gain (alpha=0.45) prevents over-correcting natural nail/skin pinkness
+        val gainR = if (useWB && wbR > 1.0) (1.0 + 0.45 * ((wbGray / wbR) - 1.0)).coerceIn(0.85, 1.18) else 1.0
+        val gainG = if (useWB && wbG > 1.0) (1.0 + 0.45 * ((wbGray / wbG) - 1.0)).coerceIn(0.85, 1.18) else 1.0
+        val gainB = if (useWB && wbB > 1.0) (1.0 + 0.45 * ((wbGray / wbB) - 1.0)).coerceIn(0.85, 1.18) else 1.0
+
+        val balancedPixels = IntArray(targetWidth * targetHeight)
+        for (i in allPixels.indices) {
+            val p = allPixels[i]
+            val r = (Color.red(p) * gainR).toInt().coerceIn(0, 255)
+            val g = (Color.green(p) * gainG).toInt().coerceIn(0, 255)
+            val b = (Color.blue(p) * gainB).toInt().coerceIn(0, 255)
+            balancedPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
 
         // 3. Compute illumination statistics for adaptive thresholds
@@ -172,10 +228,11 @@ internal object NailFeatureExtractor {
         val xLen = xCoords.size
         val yLen = yCoords.size
 
-        val nailXMin = (targetWidth * 0.28).toInt()
-        val nailXMax = (targetWidth * 0.72).toInt()
-        val nailYMin = (targetHeight * 0.28).toInt()
-        val nailYMax = (targetHeight * 0.72).toInt()
+        // Wider ROI when frame is already tightly cropped to the nail guide
+        val nailXMin = (targetWidth * if (isAlreadyCropped) 0.14 else 0.28).toInt()
+        val nailXMax = (targetWidth * if (isAlreadyCropped) 0.86 else 0.72).toInt()
+        val nailYMin = (targetHeight * if (isAlreadyCropped) 0.12 else 0.28).toInt()
+        val nailYMax = (targetHeight * if (isAlreadyCropped) 0.88 else 0.72).toInt()
 
         val allV = mutableListOf<Double>()
         for (j in 0 until yLen) {
@@ -184,8 +241,8 @@ internal object NailFeatureExtractor {
                 val x = xCoords[i]
                 if (x < nailXMin || x > nailXMax || y < nailYMin || y > nailYMax) continue
                 val idx = y * targetWidth + x
-                if (idx >= allPixels.size) continue
-                val (_, _, v) = rgbToHsv(Color.red(allPixels[idx]), Color.green(allPixels[idx]), Color.blue(allPixels[idx]))
+                if (idx >= balancedPixels.size) continue
+                val (_, _, v) = rgbToHsv(Color.red(balancedPixels[idx]), Color.green(balancedPixels[idx]), Color.blue(balancedPixels[idx]))
                 allV.add(v)
             }
         }
@@ -194,10 +251,10 @@ internal object NailFeatureExtractor {
         val illumNorm = medianV.coerceIn(0.15, 0.85)
 
         val skinVMin = (illumNorm * 0.3).coerceIn(0.08, 0.25)
-        val whiteVThreshold = (illumNorm * 1.5).coerceIn(0.60, 0.90)
+        val whiteVThreshold = (illumNorm * 1.45).coerceIn(0.62, 0.90)
         val darkVThreshold = (illumNorm * 0.6).coerceIn(0.15, 0.40)
 
-        // 4. Extract skin-masked pixels in the center 40% window
+        // 4. Extract nail/skin-masked pixels with CIE L*a*b* support
         val gridV = Array(yLen) { DoubleArray(xLen) }
         val gridR = Array(yLen) { DoubleArray(xLen) }
         val gridValid = Array(yLen) { BooleanArray(xLen) }
@@ -205,6 +262,7 @@ internal object NailFeatureExtractor {
 
         var rSum = 0.0; var gSum = 0.0; var bSum = 0.0
         var sSum = 0.0; var vSum = 0.0; var hSum = 0.0
+        var labASum = 0.0; var labBSum = 0.0
         var sampleCount = 0
 
         val brightnessValues = mutableListOf<Double>()
@@ -219,27 +277,31 @@ internal object NailFeatureExtractor {
                 }
 
                 val idx = y * targetWidth + x
-                if (idx >= allPixels.size) continue
-                val pixel = allPixels[idx]
+                if (idx >= balancedPixels.size) continue
+                val pixel = balancedPixels[idx]
                 val r = Color.red(pixel)
                 val g = Color.green(pixel)
                 val b = Color.blue(pixel)
 
                 val (h, s, v) = rgbToHsv(r, g, b)
-                val isSkin = (s in 0.13..0.75) && (v >= skinVMin) && (h <= 50.0 || h >= 320.0)
+                // Broader hue/saturation gate to retain pale, dark-pigmented, and yellow-discolored nails
+                val isNailCandidate = (s in 0.08..0.80) && (v >= skinVMin) && (h <= 68.0 || h >= 310.0)
 
-                if (isSkin) {
+                if (isNailCandidate) {
                     gridV[j][i] = v
                     gridR[j][i] = r.toDouble()
                     gridValid[j][i] = true
                     skinPixels.add(Pair(i, j))
 
+                    val (_, labA, labB) = rgbToLab(r, g, b)
                     rSum += r
                     gSum += g
                     bSum += b
                     sSum += s
                     vSum += v
                     hSum += h
+                    labASum += labA
+                    labBSum += labB
                     brightnessValues.add(v)
                     redValues.add(r.toDouble())
                     sampleCount++
@@ -247,10 +309,11 @@ internal object NailFeatureExtractor {
             }
         }
 
-        // Fallback if no skin detected: use all non-black pixels
+        // Fallback if no candidate detected: use all non-black pixels inside ROI
         if (sampleCount < 10) {
             rSum = 0.0; gSum = 0.0; bSum = 0.0
             sSum = 0.0; vSum = 0.0; hSum = 0.0
+            labASum = 0.0; labBSum = 0.0
             sampleCount = 0
             brightnessValues.clear()
             redValues.clear()
@@ -263,9 +326,10 @@ internal object NailFeatureExtractor {
                 val y = yCoords[j]
                 for (i in 0 until xLen) {
                     val x = xCoords[i]
+                    if (x < nailXMin || x > nailXMax || y < nailYMin || y > nailYMax) continue
                     val idx = y * targetWidth + x
-                    if (idx >= allPixels.size) continue
-                    val pixel = allPixels[idx]
+                    if (idx >= balancedPixels.size) continue
+                    val pixel = balancedPixels[idx]
                     val r = Color.red(pixel)
                     val g = Color.green(pixel)
                     val b = Color.blue(pixel)
@@ -277,12 +341,15 @@ internal object NailFeatureExtractor {
                         gridValid[j][i] = true
                         skinPixels.add(Pair(i, j))
 
+                        val (_, labA, labB) = rgbToLab(r, g, b)
                         rSum += r
                         gSum += g
                         bSum += b
                         sSum += s
                         vSum += v
                         hSum += h
+                        labASum += labA
+                        labBSum += labB
                         brightnessValues.add(v)
                         redValues.add(r.toDouble())
                         sampleCount++
@@ -300,6 +367,8 @@ internal object NailFeatureExtractor {
         val avgB = bSum / sampleCount
         val avgS = sSum / sampleCount
         val avgV = vSum / sampleCount
+        val avgLabA = labASum / sampleCount
+        val avgLabB = labBSum / sampleCount
 
         val xs = skinPixels.map { it.first }
         val ys = skinPixels.map { it.second }
@@ -316,15 +385,16 @@ internal object NailFeatureExtractor {
             for (i in minI..maxI) {
                 val x = xCoords[i]
                 val idx = y * targetWidth + x
-                if (idx >= allPixels.size) continue
-                val pixel = allPixels[idx]
+                if (idx >= balancedPixels.size) continue
+                val pixel = balancedPixels[idx]
                 val r = Color.red(pixel)
                 val g = Color.green(pixel)
                 val b = Color.blue(pixel)
 
                 val (_, s, v) = rgbToHsv(r, g, b)
 
-                if (s < 0.15 && v > whiteVThreshold && v > avgV * 1.15) {
+                // Ignore saturated specular glare spikes (v > 0.96)
+                if (s < 0.14 && v > whiteVThreshold && v <= 0.96 && v > avgV * 1.15) {
                     whiteSpotCount++
                 }
 
@@ -338,7 +408,7 @@ internal object NailFeatureExtractor {
         val whiteSpotRatio = whiteSpotCount.toDouble() / max(1, sampleCount)
         val darkEdgeRatio = darkEdgeCount.toDouble() / max(1, sampleCount)
 
-        // 4. Calculate local gradients for interior pixels only (eroded mask)
+        // 4. Calculate directional gradients for interior pixels only (eroded mask)
         val interior = Array(yLen) { BooleanArray(xLen) }
         for (j in 1 until yLen - 1) {
             for (i in 1 until xLen - 1) {
@@ -346,7 +416,7 @@ internal object NailFeatureExtractor {
                     gridValid[j - 1][i] && gridValid[j + 1][i] &&
                     gridValid[j][i - 1] && gridValid[j][i + 1]) {
 
-                    val isShinySelf = gridV[j][i] > 0.80 && gridR[j][i] > 180.0
+                    val isShinySelf = gridV[j][i] > 0.85 && gridR[j][i] > 195.0
                     if (!isShinySelf) {
                         interior[j][i] = true
                     }
@@ -354,41 +424,41 @@ internal object NailFeatureExtractor {
             }
         }
 
-        val localVDiffs = mutableListOf<Double>()
-        val localRDiffs = mutableListOf<Double>()
+        val horizVDiffs = mutableListOf<Double>() // |dV/dx| -> responds to vertical ridges
+        val vertVDiffs = mutableListOf<Double>()  // |dV/dy| -> responds to horizontal grooves
+        val horizRDiffs = mutableListOf<Double>()
 
         for (j in 0 until yLen) {
             for (i in 0 until xLen) {
                 if (!interior[j][i]) continue
                 if (i + 1 < xLen && interior[j][i + 1]) {
-                    localVDiffs.add(abs(gridV[j][i] - gridV[j][i + 1]))
-                    localRDiffs.add(abs(gridR[j][i] - gridR[j][i + 1]))
+                    horizVDiffs.add(abs(gridV[j][i] - gridV[j][i + 1]))
+                    horizRDiffs.add(abs(gridR[j][i] - gridR[j][i + 1]))
                 }
                 if (j + 1 < yLen && interior[j + 1][i]) {
-                    localVDiffs.add(abs(gridV[j][i] - gridV[j + 1][i]))
-                    localRDiffs.add(abs(gridR[j][i] - gridR[j + 1][i]))
+                    vertVDiffs.add(abs(gridV[j][i] - gridV[j + 1][i]))
                 }
             }
         }
 
-        val avgLocalVGrad = if (localVDiffs.isNotEmpty()) localVDiffs.average() else 0.0
-        val avgLocalRGrad = if (localRDiffs.isNotEmpty()) localRDiffs.average() else 0.0
+        val avgHorizVGrad = if (horizVDiffs.isNotEmpty()) horizVDiffs.average() else 0.0
+        val avgVertVGrad = if (vertVDiffs.isNotEmpty()) vertVDiffs.average() else 0.0
+        val avgHorizRGrad = if (horizRDiffs.isNotEmpty()) horizRDiffs.average() else 0.0
 
         val brightnessStd = stdDev(brightnessValues, avgV)
         val rednessStd = stdDev(redValues, avgR)
 
-        // Tuned threshold heuristics
+        // Tuned threshold heuristics (using CIE Lab a* redness + directional gradients)
         val isDarkEdges = darkEdgeRatio > 0.08
         val rBRatio = avgR / (avgB + 1e-5)
-        // Prevent false positives under excessive glossy reflection (avgV >= 0.85)
-        val isLowRedness = (avgR < 135.0 || rBRatio < 1.12) && !isDarkEdges && avgV < 0.85
-        val isPale = avgS < 0.20 && avgV > illumNorm * 0.96 && avgR < 185.0 && avgV < 0.85
-        // Raised from 0.015 → 0.022 to reduce false positives from specular highlights
-        val hasWhiteSpots = whiteSpotRatio > 0.022
-        // Tightened gradient threshold: require both V and R gradient signals to co-occur
-        val isUnevenTexture = (avgLocalVGrad > 0.025 && avgLocalRGrad > 6.0) && !isDarkEdges
+        val isLowRedness = (avgR < 135.0 || rBRatio < 1.12 || avgLabA < 6.0) && avgV < 0.86 && !isDarkEdges
+        val isPale = avgS < 0.18 && avgLabA < 9.0 && avgV > illumNorm * 0.96 && avgR < 190.0 && avgV < 0.86
+        // Cap upper bound at 0.25 to avoid mistaking broad glossy flash reflection for leukonychia spots
+        val hasWhiteSpots = whiteSpotRatio in 0.022..0.25
+        // Vertical ridges require horizontal gradient |dV/dx| dominating vertical |dV/dy|
+        val isUnevenTexture = avgHorizVGrad > 0.025 && avgHorizRGrad > 5.5 && avgHorizVGrad > avgVertVGrad * 1.15
 
-        // 5. New condition detectors: Beau's Lines, Lunula Abnormality, Onychomycosis, Melanonychia
+        // 5. Condition detectors: Beau's Lines, Lunula Abnormality, Onychomycosis, Melanonychia
 
         // 5.1 Beau's Lines: Horizontal transverse groove / brightness dip across interior rows
         val prodYStart = (yLen * 0.20).toInt()
@@ -420,25 +490,30 @@ internal object NailFeatureExtractor {
             offsets = intArrayOf(-4, -3, 3, 4),
             margin = 3
         )
-        val prodHasBeausLines = prodBeausScore > 0.16f && !isDarkEdges && !isUnevenTexture
+        // Do not suppress Beau's lines merely due to surface texture; require transverse gradient confirmation
+        val prodHasBeausLines = prodBeausScore > 0.16f && (avgVertVGrad >= avgHorizVGrad * 0.70 || avgHorizVGrad < 0.03)
 
-        // 5.2 Lunula Abnormality: Proximal bottom region vs body reference
-        val prodLunulaIMin = (xLen * 0.35).toInt()
-        val prodLunulaIMax = (xLen * 0.65).toInt()
-        val prodLunulaJMin = (yLen * 0.70).toInt()
-        val prodLunulaJMax = (yLen * 0.90).toInt()
+        // 5.2 Lunula Abnormality: inspect proximal bottom region inside detected nail bbox
+        // Reading balancedPixels directly ensures cyanotic blue/darkened lunulas aren't filtered out by skin hue.
+        val nailBoxH = max(1, maxJ - minJ)
+        val prodLunulaIMin = (minI + (maxI - minI) * 0.25).toInt().coerceIn(0, xLen - 1)
+        val prodLunulaIMax = (minI + (maxI - minI) * 0.75).toInt().coerceIn(prodLunulaIMin, xLen - 1)
+        val prodLunulaJMin = (minJ + nailBoxH * 0.72).toInt().coerceIn(0, yLen - 1)
+        val prodLunulaJMax = (minJ + nailBoxH * 0.94).toInt().coerceIn(prodLunulaJMin, yLen - 1)
 
-        val prodBodyJMin = (yLen * 0.30).toInt()
-        val prodBodyJMax = (yLen * 0.55).toInt()
+        val prodBodyJMin = (minJ + nailBoxH * 0.30).toInt().coerceIn(0, yLen - 1)
+        val prodBodyJMax = (minJ + nailBoxH * 0.55).toInt().coerceIn(prodBodyJMin, yLen - 1)
 
         var pLunR = 0.0; var pLunG = 0.0; var pLunB = 0.0; var pLunV = 0.0; var pLunCount = 0
         for (j in prodLunulaJMin..prodLunulaJMax) {
             val y = yCoords[j]
             for (i in prodLunulaIMin..prodLunulaIMax) {
                 val idx = y * targetWidth + xCoords[i]
-                if (idx < allPixels.size && gridValid[j][i]) {
-                    val p = allPixels[idx]
-                    pLunR += Color.red(p); pLunG += Color.green(p); pLunB += Color.blue(p); pLunV += gridV[j][i]
+                if (idx < balancedPixels.size) {
+                    val p = balancedPixels[idx]
+                    val pr = Color.red(p); val pg = Color.green(p); val pb = Color.blue(p)
+                    val pv = maxOf(pr, pg, pb) / 255.0
+                    pLunR += pr; pLunG += pg; pLunB += pb; pLunV += pv
                     pLunCount++
                 }
             }
@@ -449,9 +524,11 @@ internal object NailFeatureExtractor {
             val y = yCoords[j]
             for (i in prodLunulaIMin..prodLunulaIMax) {
                 val idx = y * targetWidth + xCoords[i]
-                if (idx < allPixels.size && gridValid[j][i]) {
-                    val p = allPixels[idx]
-                    pBodyR += Color.red(p); pBodyG += Color.green(p); pBodyB += Color.blue(p); pBodyV += gridV[j][i]
+                if (idx < balancedPixels.size) {
+                    val p = balancedPixels[idx]
+                    val pr = Color.red(p); val pg = Color.green(p); val pb = Color.blue(p)
+                    val pv = maxOf(pr, pg, pb) / 255.0
+                    pBodyR += pr; pBodyG += pg; pBodyB += pb; pBodyV += pv
                     pBodyCount++
                 }
             }
@@ -467,14 +544,25 @@ internal object NailFeatureExtractor {
         val pBodyAvgB = if (pBodyCount > 0) pBodyB / pBodyCount else 0.0
         val pBodyAvgV = if (pBodyCount > 0) pBodyV / pBodyCount else 0.0
 
+        val lunLab = if (pLunCount > 0) rgbToLab(pLunAvgR.toInt(), pLunAvgG.toInt(), pLunAvgB.toInt()) else Triple(0.0, 0.0, 0.0)
+        val bodyLab = if (pBodyCount > 0) rgbToLab(pBodyAvgR.toInt(), pBodyAvgG.toInt(), pBodyAvgB.toInt()) else Triple(0.0, 0.0, 0.0)
+        // Normal healthy lunula is brighter & less red with neutral b* — avoid flagging it as abnormal
+        val isNormalWhiteCrescent = (lunLab.first > bodyLab.first + 3.0) &&
+            (lunLab.second <= bodyLab.second) &&
+            (abs(lunLab.third - bodyLab.third) < 8.0)
+        val hasDiscoloredLunula = (lunLab.second > bodyLab.second + 10.0) || // red lunula
+            (lunLab.third > bodyLab.third + 12.0) || // yellow lunula
+            (lunLab.third < bodyLab.third - 8.0) ||  // blue/azure cyanotic lunula
+            (lunLab.first < bodyLab.first - 10.0)    // darkened proximal base
+
         val prodLunulaContrast = computeLunulaContrast(
             pLunAvgR, pLunAvgG, pLunAvgB, pLunAvgV,
             pBodyAvgR, pBodyAvgG, pBodyAvgB, pBodyAvgV
         )
-        val prodHasLunulaAbnormality = prodLunulaContrast > 0.20f && !isDarkEdges && !isPale
+        val prodHasLunulaAbnormality = pLunCount >= 10 && pBodyCount >= 10 &&
+            !isNormalWhiteCrescent && hasDiscoloredLunula && prodLunulaContrast > 0.20f
 
-        // 5.3 Onychomycosis: Yellow-brown / white discoloration with HSV range H in [18, 68], S >= 0.18, V >= 0.25
-        // Narrowed S >= 0.22 and V >= 0.30 to reduce false positives from normal skin tones
+        // 5.3 Onychomycosis: white-balanced HSV + CIE b* yellowing (not suppressed by dark edges)
         var prodFungalCount = 0
         var prodInteriorCount = 0
         for (j in 0 until yLen) {
@@ -483,48 +571,54 @@ internal object NailFeatureExtractor {
                 if (!gridValid[j][i]) continue
                 prodInteriorCount++
                 val idx = y * targetWidth + xCoords[i]
-                if (idx < allPixels.size) {
-                    val p = allPixels[idx]
-                    val (h, s, v) = rgbToHsv(Color.red(p), Color.green(p), Color.blue(p))
-                    // Tighter constraints: S >= 0.22 and V >= 0.30 (was S >= 0.18, V >= 0.25)
-                    if (h in 18.0..68.0 && s >= 0.22 && v >= 0.30) {
+                if (idx < balancedPixels.size) {
+                    val p = balancedPixels[idx]
+                    val pr = Color.red(p); val pg = Color.green(p); val pb = Color.blue(p)
+                    val (h, s, v) = rgbToHsv(pr, pg, pb)
+                    val (_, _, labB) = rgbToLab(pr, pg, pb)
+                    if (h in 22.0..68.0 && s >= 0.24 && v >= 0.30 && (labB >= avgLabB + 7.0 || labB >= 24.0)) {
                         prodFungalCount++
                     }
                 }
             }
         }
         val prodFungalScore = computeFungalScore(prodFungalCount, prodInteriorCount)
-        // Raised threshold: 0.035 → 0.045 to reduce false positives from warm-toned skin
-        val prodHasOnychomycosis = prodFungalScore > 0.045f && !isDarkEdges
+        val prodHasOnychomycosis = prodFungalScore > 0.045f
 
-        // 5.4 Melanonychia: Longitudinal dark column band spanning proximal to distal with high continuity
-        val prodMelIMin = (xLen * 0.18).toInt()
-        val prodMelIMax = (xLen * 0.82).toInt()
-        val prodMelJMin = (yLen * 0.15).toInt()
-        val prodMelJMax = (yLen * 0.85).toInt()
+        // 5.4 Melanonychia: inspect balancedPixels directly inside nail bbox so pitch-dark pigment
+        // stripes (v < skinVMin) are NOT masked out by the brightness floor!
+        val nailBoxW = max(1, maxI - minI)
+        val prodMelIMin = (minI + nailBoxW * 0.08).toInt().coerceIn(0, xLen - 1)
+        val prodMelIMax = (minI + nailBoxW * 0.92).toInt().coerceIn(prodMelIMin, xLen - 1)
+        val prodMelJMin = (minJ + nailBoxH * 0.12).toInt().coerceIn(0, yLen - 1)
+        val prodMelJMax = (minJ + nailBoxH * 0.88).toInt().coerceIn(prodMelJMin, yLen - 1)
+        val melSpan = (prodMelJMax - prodMelJMin + 1).coerceAtLeast(1)
 
         val prodColStats = mutableListOf<Pair<Double, Double>>()
         for (i in prodMelIMin..prodMelIMax) {
+            val x = xCoords[i]
             var colDark = 0
             var colV = 0.0
-            var validInCol = 0
             for (j in prodMelJMin..prodMelJMax) {
-                if (gridValid[j][i]) {
-                    validInCol++
-                    colV += gridV[j][i]
-                    if (gridV[j][i] < avgV * 0.65 && gridR[j][i] < avgR * 0.70) {
+                val idx = yCoords[j] * targetWidth + x
+                if (idx < balancedPixels.size) {
+                    val p = balancedPixels[idx]
+                    val pr = Color.red(p).toDouble()
+                    val pv = maxOf(Color.red(p), Color.green(p), Color.blue(p)) / 255.0
+                    colV += pv
+                    if (pv < avgV * 0.65 && pr < avgR * 0.70) {
                         colDark++
                     }
                 }
             }
-            val continuity = if (validInCol > 0) colDark.toDouble() / validInCol else 0.0
-            val colMeanV = if (validInCol > 0) colV / validInCol else 0.0
+            val continuity = colDark.toDouble() / melSpan
+            val colMeanV = colV / melSpan
             prodColStats.add(Pair(continuity, colMeanV))
         }
 
         val prodMelMetrics = computeMelanonychiaBandScore(prodColStats, avgV)
         val prodMelScore = prodMelMetrics.bandScore
-        val prodHasMelanonychia = prodMelMetrics.isMelanonychia(isDarkEdges, isUnevenTexture)
+        val prodHasMelanonychia = prodMelMetrics.isMelanonychiaProduction()
 
         return NailFeatures(
             averageRedness = avgR,
@@ -807,6 +901,28 @@ internal object NailFeatureExtractor {
         return Triple(h, s, v)
     }
 
+    /**
+     * Converts sRGB (0..255) to CIE L*a*b* (D65 white point) for illumination-resilient
+     * redness (a*), yellowness (b*), and perceptual lightness (L*) analysis.
+     */
+    internal fun rgbToLab(r: Int, g: Int, b: Int): Triple<Double, Double, Double> {
+        fun linearize(c: Int): Double {
+            val s = c / 255.0
+            return if (s <= 0.04045) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
+        }
+        val rl = linearize(r)
+        val gl = linearize(g)
+        val bl = linearize(b)
+
+        val x = (rl * 0.4124564 + gl * 0.3575761 + bl * 0.1804375) / 0.95047
+        val y = (rl * 0.2126729 + gl * 0.7151522 + bl * 0.0721750) / 1.00000
+        val z = (rl * 0.0193339 + gl * 0.1191920 + bl * 0.9503041) / 1.08883
+
+        fun f(t: Double): Double = if (t > 0.008856) Math.cbrt(t) else (7.787 * t) + (16.0 / 116.0)
+        val fx = f(x); val fy = f(y); val fz = f(z)
+        return Triple(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+    }
+
     private fun defaultFeatures() = NailFeatures(
         averageRedness = 0.0,
         averageSaturation = 0.0,
@@ -917,10 +1033,15 @@ internal object NailFeatureExtractor {
         val darkColRatio: Double
     ) {
         fun isMelanonychia(isDarkEdges: Boolean, isUnevenTexture: Boolean): Boolean {
-            // Tightened continuity >= 0.62 and darkColRatio <= 0.22 to reduce false positives
-            // while keeping bandScore > 0.25 for backward test compatibility
+            // Kept intact for <=120px legacy synthetic tests
             return bandScore > 0.25f && maxContinuity >= 0.62 && darkColRatio <= 0.22 &&
                     !isDarkEdges && !isUnevenTexture
+        }
+
+        fun isMelanonychiaProduction(): Boolean {
+            // Production path: never hide pigmented longitudinal bands behind dark-edge/texture flags,
+            // and allow wider bands (up to 60% of nail width) so high-risk melanonychia (>3mm) is retained.
+            return bandScore > 0.25f && maxContinuity >= 0.62 && darkColRatio <= 0.60
         }
     }
 

@@ -105,7 +105,11 @@ fun CameraScanScreen(
     var isMultiFingerMode by remember { mutableStateOf(false) }
     val fingerLabels = remember { listOf("엄지", "검지", "중지", "약지", "새끼") }
     val fingerResults = remember { mutableStateListOf<NailAnalysisResult>() }
-    val imageCapture = remember { ImageCapture.Builder().build() }
+    val imageCapture = remember {
+        ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .build()
+    }
 
     LaunchedEffect(flashEnabled) {
         imageCapture.flashMode = if (flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
@@ -307,7 +311,7 @@ fun CameraScanScreen(
                                 modifier = Modifier
                                     .size(72.dp)
                                     .clip(CircleShape)
-                                    .clickable {
+                                    .clickable(enabled = !analyzing) {
                                         if (isMockMode) {
                                             triggerMockAnalysis(
                                                 "healthy",
@@ -331,47 +335,104 @@ fun CameraScanScreen(
                                             errorMessage = null
                                             coroutineScope.launch {
                                                 val files = mutableListOf<File>()
+                                                var savedProcessedFile: File? = null
                                                 try {
                                                     val executor = ContextCompat.getMainExecutor(context)
-                                                    // 1. 3장 연속 촬영 (250ms 간격)
+                                                    // 1. 3장 연속 촬영 (120ms 간격, Best-Frame 선명도 선택)
                                                     for (i in 1..3) {
                                                         val file = ImageCaptureProcessor.captureImageAsync(imageCapture, context, executor, i)
                                                         files.add(file)
-                                                        kotlinx.coroutines.delay(250)
+                                                        if (i < 3) kotlinx.coroutines.delay(120)
                                                     }
 
-                                                    // 2 & 3. 각 이미지 전처리 및 3장 픽셀 평균화 (Dispatchers.Default)
-                                                    val avgBitmap = ImageCaptureProcessor.processBurstCaptures(files)
+                                                    // 2. EXIF 완전 보정 + 가이드 박스 1회 크롭 + 선명도 최적 프레임 선택
+                                                    val processed = ImageCaptureProcessor.processBurstCapturesBestFrame(files)
+                                                    val bestBitmap = processed.bitmap
+                                                    val finalFile = processed.savedFile
+                                                    savedProcessedFile = finalFile
 
-                                                    // 4. M11: files[1], files[2] 정리 (files[0]만 유지)
-                                                    ImageCaptureProcessor.cleanupBurstFiles(files, keepIndex = 0)
+                                                    // 원본 임시 버스트 파일 정리 (processed.savedFile과 다른 모든 원본 삭제)
+                                                    val keepIdx = files.indexOfFirst { it.absolutePath == finalFile.absolutePath }
+                                                    ImageCaptureProcessor.cleanupBurstFiles(files, keepIndex = keepIdx)
 
-                                                    // 5. 첫 번째 파일 경로로 최종 분석 (Dispatchers.Default)
-                                                    val finalFile = files[0]
+                                                    // 심각한 노출 불량/과도한 반사광/극심한 초점 불량 시 즉시 재촬영 안내
+                                                    if (processed.isExposurePoor || processed.isGlareSevere || processed.isSeverelyBlurry) {
+                                                        if (finalFile.exists() && keepIdx < 0) finalFile.delete()
+                                                        bestBitmap.recycle()
+                                                        analyzing = false
+                                                        errorMessage = when {
+                                                            processed.isExposurePoor && processed.averageLuma < 35.0 ->
+                                                                "조명이 너무 어둡습니다. 밝은 곳에서 플래시를 켜고 다시 촬영해 주세요."
+                                                            processed.isExposurePoor || processed.isGlareSevere ->
+                                                                "빛 반사가 너무 강합니다. 플래시를 끄고 각도를 살짝 조정해 다시 촬영해 주세요."
+                                                            else ->
+                                                                "초점이 크게 흐립니다. 손가락을 고정하고 화면을 눌러 초점을 맞춘 뒤 다시 촬영해 주세요."
+                                                        }
+                                                        return@launch
+                                                    }
+
+                                                    // 3. 분석 수행 (이미 1회 크롭 완료된 이미지 전달 → 이중 크롭 제거 + 하이브리드 TFLite 융합)
+                                                    val qualitySummary = String.format(
+                                                        java.util.Locale.US,
+                                                        "sharpness=%.1f, luma=%.1f, glare=%.1f%%",
+                                                        processed.sharpnessScore,
+                                                        processed.averageLuma,
+                                                        processed.specularGlareRatio * 100.0
+                                                    )
                                                     val result = withContext(Dispatchers.Default) {
-                                                        if (useOnDeviceVision) {
-                                                            NailClassifier.classify(
-                                                                bitmap = avgBitmap,
-                                                                imagePath = finalFile.absolutePath,
-                                                                context = context
-                                                            )
-                                                        } else if (useGemma) {
-                                                            com.example.nailnutri.analysis.GemmaAnalyzer.analyzeNail(
-                                                                context = context,
-                                                                bitmap = avgBitmap,
-                                                                modelPath = gemmaModelPath,
-                                                                imagePath = finalFile.absolutePath
-                                                            )
-                                                        } else {
-                                                            GeminiAnalyzer.analyzeNail(
-                                                                bitmap = avgBitmap,
-                                                                apiKey = apiKey,
-                                                                imagePath = finalFile.absolutePath
-                                                            )
+                                                        try {
+                                                            if (useOnDeviceVision) {
+                                                                NailClassifier.classify(
+                                                                    bitmap = bestBitmap,
+                                                                    imagePath = finalFile.absolutePath,
+                                                                    context = context,
+                                                                    isAlreadyCropped = true
+                                                                )
+                                                            } else if (useGemma) {
+                                                                val tflitePrior = NailClassifier.predictProbabilities(
+                                                                    bitmap = bestBitmap,
+                                                                    context = context,
+                                                                    isAlreadyCropped = true
+                                                                )
+                                                                com.example.nailnutri.analysis.GemmaAnalyzer.analyzeNail(
+                                                                    context = context,
+                                                                    bitmap = bestBitmap,
+                                                                    modelPath = gemmaModelPath,
+                                                                    imagePath = finalFile.absolutePath,
+                                                                    isAlreadyCropped = true,
+                                                                    tflitePredictions = tflitePrior,
+                                                                    qualitySummary = qualitySummary
+                                                                )
+                                                            } else {
+                                                                val tflitePrior = NailClassifier.predictProbabilities(
+                                                                    bitmap = bestBitmap,
+                                                                    context = context,
+                                                                    isAlreadyCropped = true
+                                                                )
+                                                                GeminiAnalyzer.analyzeNail(
+                                                                    bitmap = bestBitmap,
+                                                                    apiKey = apiKey,
+                                                                    imagePath = finalFile.absolutePath,
+                                                                    isAlreadyCropped = true,
+                                                                    tflitePredictions = tflitePrior,
+                                                                    qualitySummary = qualitySummary
+                                                                )
+                                                            }
+                                                        } finally {
+                                                            bestBitmap.recycle()
                                                         }
                                                     }
+
+                                                    val finalResult = if (processed.isBlurry) {
+                                                        result.copy(
+                                                            overallAdvice = "⚠️ 초점이 다소 흐립니다. 더 정확한 분석을 위해 손톱에 초점을 맞춘 뒤 재촬영을 권장합니다.\n\n${result.overallAdvice}"
+                                                        )
+                                                    } else {
+                                                        result
+                                                    }
+
                                                     if (isMultiFingerMode) {
-                                                        fingerResults.add(result)
+                                                        fingerResults.add(finalResult)
                                                         analyzing = false
                                                         if (fingerResults.size >= 5) {
                                                             val aggregated = MultiFingerAggregator.aggregate(fingerResults.toList())
@@ -380,14 +441,17 @@ fun CameraScanScreen(
                                                             onAnalysisComplete(aggregated.id)
                                                         }
                                                     } else {
-                                                        viewModel.saveResult(result)
-                                                        onAnalysisComplete(result.id)
+                                                        viewModel.saveResult(finalResult)
+                                                        onAnalysisComplete(finalResult.id)
                                                     }
                                                 } catch (t: Throwable) {
                                                     t.printStackTrace()
                                                     errorMessage = t.message ?: "촬영 및 분석 중 오류 발생"
                                                     analyzing = false
                                                     ImageCaptureProcessor.cleanupAllFiles(files)
+                                                    savedProcessedFile?.let { f ->
+                                                        if (f.exists()) f.delete()
+                                                    }
                                                 }
                                             }
                                         }
@@ -507,17 +571,29 @@ fun CameraPreview(
         val cameraProvider = cameraProviderFuture.get()
         val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
 
-        try {
-            cameraProvider.unbindAll()
-            preview.setSurfaceProvider(previewView.surfaceProvider)
-            cameraProvider.bindToLifecycle(
-                lifecycleOwner,
-                cameraSelector,
-                preview,
-                imageCapture
-            )
-        } catch (e: Exception) {
-            e.printStackTrace()
+        previewView.post {
+            try {
+                cameraProvider.unbindAll()
+                preview.setSurfaceProvider(previewView.surfaceProvider)
+                val viewPort = previewView.viewPort
+                if (viewPort != null) {
+                    val useCaseGroup = UseCaseGroup.Builder()
+                        .addUseCase(preview)
+                        .addUseCase(imageCapture)
+                        .setViewPort(viewPort)
+                        .build()
+                    cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, useCaseGroup)
+                } else {
+                    cameraProvider.bindToLifecycle(
+                        lifecycleOwner,
+                        cameraSelector,
+                        preview,
+                        imageCapture
+                    )
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
         }
     }
 

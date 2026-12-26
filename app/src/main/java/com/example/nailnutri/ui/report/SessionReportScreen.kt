@@ -357,22 +357,25 @@ fun SessionListScreen(
                     }
                     val allDeficiencies = recentResults
                         .flatMap { r -> r.deficientNutrients }
-                        .groupBy { n -> n.name }
+                        .groupBy { n -> NutritionTaxonomy.primaryKey(n.name) }
                         .entries
                         .sortedByDescending { entry -> entry.value.size }
                         .take(3)
-                        .map { entry -> entry.key }
-                    val totalDeficits = recentResults.sumOf { r -> r.deficientNutrients.size }
-                    val score = (100 - (totalDeficits * 12).coerceAtMost(80)).coerceAtLeast(10)
+                        .map { entry -> entry.value.first().name }
                     val label = DateUtils.nowKoreanSessionLabel()
-                    val report = SessionReport(
-                        id = UUID.randomUUID().toString(),
-                        createdAt = DateUtils.nowFormatted(),
+                    val tempId = UUID.randomUUID().toString()
+                    val createdAt = DateUtils.nowFormatted()
+                    val draftReport = SessionReport(
+                        id = tempId,
+                        createdAt = createdAt,
                         label = label,
                         resultIds = recentResults.map { r -> r.id },
                         topDeficiencies = allDeficiencies,
-                        overallScore = score
+                        overallScore = 100
                     )
+                    // Unify list score with detail screen's HolisticBiomarkerEngine vitalityIndex
+                    val unifiedScore = HolisticBiomarkerEngine.evaluate(draftReport, recentResults).vitalityIndex
+                    val report = draftReport.copy(overallScore = unifiedScore)
                     scope.launch {
                         repository.saveSession(report)
                         snackbarHostState.showSnackbar("세션 리포트가 생성되었습니다!")

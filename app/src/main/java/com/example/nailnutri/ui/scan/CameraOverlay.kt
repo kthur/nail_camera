@@ -31,8 +31,8 @@ fun CameraOverlay(modifier: Modifier = Modifier) {
         val width = size.width
         val height = size.height
 
-        val cardWidth = width * 0.5f
-        val cardHeight = cardWidth * 1.5f
+        val cardWidth = width * ImageCaptureProcessor.GUIDE_WIDTH_RATIO
+        val cardHeight = (cardWidth * ImageCaptureProcessor.GUIDE_HEIGHT_TO_WIDTH_RATIO).coerceAtMost(height * 0.90f)
         val xOffset = (width - cardWidth) / 2
         val yOffset = (height - cardHeight) / 2
 

@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
@@ -14,6 +13,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -43,7 +43,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.nailnutri.analysis.KitReader
 import com.example.nailnutri.data.DataRepository
+import com.example.nailnutri.ui.scan.ImageCaptureProcessor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -172,17 +175,30 @@ fun LfaScanScreen(
                                 .build()
                                 
                             val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-                            
-                            try {
-                                cameraProvider.unbindAll()
-                                cameraProvider.bindToLifecycle(
-                                    lifecycleOwner,
-                                    cameraSelector,
-                                    preview,
-                                    imageCapture
-                                )
-                            } catch (e: Exception) {
-                                e.printStackTrace()
+
+                            previewView.post {
+                                try {
+                                    cameraProvider.unbindAll()
+                                    val viewPort = previewView.viewPort
+                                    val cap = imageCapture
+                                    if (viewPort != null && cap != null) {
+                                        val group = UseCaseGroup.Builder()
+                                            .addUseCase(preview)
+                                            .addUseCase(cap)
+                                            .setViewPort(viewPort)
+                                            .build()
+                                        cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, group)
+                                    } else {
+                                        cameraProvider.bindToLifecycle(
+                                            lifecycleOwner,
+                                            cameraSelector,
+                                            preview,
+                                            imageCapture
+                                        )
+                                    }
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                }
                             }
                         }, ContextCompat.getMainExecutor(ctx))
                         
@@ -195,8 +211,8 @@ fun LfaScanScreen(
                     val canvasWidth = size.width
                     val canvasHeight = size.height
                     
-                    val boxWidth = canvasWidth * 0.8f
-                    val boxHeight = canvasHeight * 0.12f
+                    val boxWidth = canvasWidth * com.example.nailnutri.analysis.KitReader.GUIDE_WIDTH_RATIO
+                    val boxHeight = canvasHeight * com.example.nailnutri.analysis.KitReader.GUIDE_HEIGHT_RATIO
                     val left = (canvasWidth - boxWidth) / 2
                     val top = (canvasHeight - boxHeight) / 2
                     
@@ -254,18 +270,35 @@ fun LfaScanScreen(
                                     object : ImageCapture.OnImageSavedCallback {
                                         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                                             scope.launch {
-                                                val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                                                val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
                                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                                    vibrator.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+                                                    vibrator?.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
                                                 } else {
-                                                    vibrator.vibrate(120)
+                                                    @Suppress("DEPRECATION")
+                                                    vibrator?.vibrate(120)
                                                 }
-                                                
-                                                val bitmap = BitmapFactory.decodeFile(photoFile.absolutePath)
-                                                val analysis = KitReader.readKit(bitmap, photoFile.absolutePath)
-                                                if (analysis.symptoms.any { it.contains("키트 미감지") }) {
+
+                                                val analysis = withContext(Dispatchers.Default) {
+                                                    val bitmap = ImageCaptureProcessor.decodeRotatedAndDownsampled(
+                                                        photoFile.absolutePath,
+                                                        targetMaxDim = 1280
+                                                    ) ?: return@withContext null
+                                                    val cropped = KitReader.cropGuideRegion(bitmap)
+                                                    if (cropped !== bitmap) bitmap.recycle()
+                                                    try {
+                                                        KitReader.readKit(cropped, photoFile.absolutePath)
+                                                    } finally {
+                                                        cropped.recycle()
+                                                    }
+                                                }
+                                                if (analysis == null) {
                                                     isAnalyzing = false
-                                                    snackbarHostState.showSnackbar("키트 미감지: 진단 키트를 감지하지 못했습니다.")
+                                                    photoFile.delete()
+                                                    snackbarHostState.showSnackbar("이미지 디코딩에 실패했습니다. 다시 촬영해 주세요.")
+                                                } else if (analysis.symptoms.any { it.contains("키트 미감지") || it.contains("유효하지 않은 키트") }) {
+                                                    isAnalyzing = false
+                                                    photoFile.delete()
+                                                    snackbarHostState.showSnackbar(analysis.overallAdvice)
                                                 } else {
                                                     repository.saveResult(analysis)
                                                     isAnalyzing = false

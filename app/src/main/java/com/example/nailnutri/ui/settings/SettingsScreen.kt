@@ -324,7 +324,7 @@ fun SettingsScreen(
                                     coroutineScope.launch {
                                         try {
                                             val model = com.google.ai.client.generativeai.GenerativeModel(
-                                                modelName = "gemini-1.5-flash",
+                                                modelName = com.example.nailnutri.analysis.GeminiAnalyzer.DEFAULT_MODEL_NAME,
                                                 apiKey = inputKey
                                             )
                                             val response = model.generateContent("Say 'Connection Successful' in Korean in 5 words.")

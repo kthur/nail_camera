@@ -185,25 +185,33 @@ val nailModelTask = tasks.register("trainNailModel") {
     notCompatibleWithConfigurationCache("runs external Python script for ML model training")
     doLast {
         val projectDir = project.projectDir
-        val tfliteFile = File(projectDir, "src/main/assets/nail_classifier.tflite")
-        val scriptFile = File(projectDir.parentFile, "scripts/train_nail_model.py")
-        if (tfliteFile.exists()) {
-            logger.lifecycle("Nail model already exists at $tfliteFile, skipping training.")
-            logger.lifecycle("  Use --force to retrain, or delete the file manually.")
+        val v3File = File(projectDir, "src/main/assets/model_v3.tflite")
+        val legacyFile = File(projectDir, "src/main/assets/nail_classifier.tflite")
+        val scriptFile = File(projectDir.parentFile, "model_training/train_nail_classifier.py")
+        val dataCsv = File(projectDir.parentFile, "datasets/all_nail_data.csv")
+        if (v3File.exists() || legacyFile.exists()) {
+            logger.lifecycle("Bundled nail model already exists (${if (v3File.exists()) v3File.name else legacyFile.name}), skipping build-time training.")
+            logger.lifecycle("  To retrain, run model_training/train_nail_classifier.py directly.")
+        } else if (!dataCsv.exists()) {
+            logger.warn("Dataset CSV not found at $dataCsv. Skipping build-time training (run scripts/download_nail_datasets.py & preprocess_nail_data.py first).")
         } else {
-            logger.lifecycle("Training nail classifier model from Kaggle dataset...")
-            logger.lifecycle("  (Requires Python 3.8+ with tensorflow, kagglehub, pillow)")
+            logger.lifecycle("Training nail classifier model via model_training/train_nail_classifier.py...")
             val pythonCmd = if (System.getProperty("os.name").lowercase().contains("windows")) "python" else "python3"
-            val proc = ProcessBuilder(pythonCmd, scriptFile.absolutePath)
-                .directory(projectDir)
+            val proc = ProcessBuilder(
+                pythonCmd, scriptFile.absolutePath,
+                "--data_csv", dataCsv.absolutePath,
+                "--output_dir", File(projectDir, "src/main/assets").absolutePath,
+                "--model_name", "model_v3.tflite"
+            )
+                .directory(projectDir.parentFile)
                 .inheritIO()
                 .start()
             val exitCode = proc.waitFor()
             if (exitCode != 0) {
                 logger.warn("Model training exited with code $exitCode.")
                 logger.warn("  The app will fall back to the rule-based classifier.")
-            } else if (tfliteFile.exists()) {
-                logger.lifecycle("Nail classifier model trained successfully!")
+            } else if (v3File.exists()) {
+                logger.lifecycle("Nail classifier model_v3.tflite trained successfully!")
             }
         }
     }

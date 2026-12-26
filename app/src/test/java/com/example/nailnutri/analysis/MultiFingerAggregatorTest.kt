@@ -84,4 +84,25 @@ class MultiFingerAggregatorTest {
         // (3 + 3 + 2) / 3 = 2.67 >= 2.5 -> "Severe"
         assertEquals("Severe", zincResult.severity)
     }
+
+    @Test
+    fun testSingleFingerMelanoma_neverDroppedByMajorityVote() {
+        val healthy = makeFingerResult(1, "특이사항 없음 (건강함)", confidence = 0.85f)
+        val melanoma = makeFingerResult(
+            5,
+            "말단 흑자성 흑색종 의심 병변 (Acral Lentiginous Melanoma)",
+            confidence = 0.78f
+        )
+        val fingers = listOf(
+            healthy,
+            healthy.copy(id = "f_2", imagePath = "f2.jpg"),
+            healthy.copy(id = "f_3", imagePath = "f3.jpg"),
+            healthy.copy(id = "f_4", imagePath = "f4.jpg"),
+            melanoma
+        )
+        val aggregated = MultiFingerAggregator.aggregate(fingers)
+        assertTrue("Single-finger melanoma must be retained", aggregated.symptoms.any { it.contains("흑색종") })
+        assertTrue("Advice must prioritize dermatologist visit", aggregated.overallAdvice.contains("피부과"))
+        assertEquals("Representative image must point to melanoma finger", "finger_5.jpg", aggregated.imagePath)
+    }
 }

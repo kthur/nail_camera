@@ -136,6 +136,13 @@ class DefaultDataRepository(context: Context) : DataRepository {
             val positive = securePrefs.getInt("feedback_positive_count", 0)
             val offset = securePrefs.getFloat("calibration_offset", 0.0f)
             com.example.nailnutri.analysis.PersonalizationCalibrator.loadState(total, positive, offset)
+            val scopedJson = securePrefs.getString("calibration_condition_offsets", null)
+            if (!scopedJson.isNullOrBlank()) {
+                val scoped = runCatching {
+                    json.decodeFromString<Map<String, Float>>(scopedJson)
+                }.getOrDefault(emptyMap())
+                com.example.nailnutri.analysis.PersonalizationCalibrator.loadConditionOffsets(scoped)
+            }
         } catch (_: Throwable) {
         }
     }
@@ -283,15 +290,60 @@ class DefaultDataRepository(context: Context) : DataRepository {
     }
 
     override suspend fun submitAnalysisFeedback(resultId: String, isAccurate: Boolean) {
-        val newOffset = com.example.nailnutri.analysis.PersonalizationCalibrator.recordFeedback(isAccurate)
+        val targetCondition = runCatching {
+            val entity = dao.getResultById(resultId)
+            val primarySymptom = entity?.let { DbMapper.toDomain(it).symptoms.firstOrNull() }.orEmpty()
+            inferConditionKeyFromSymptom(primarySymptom)
+        }.getOrNull()
+
+        val reason = if (isAccurate) {
+            com.example.nailnutri.analysis.PersonalizationCalibrator.FeedbackReason.ACCURATE
+        } else {
+            com.example.nailnutri.analysis.PersonalizationCalibrator.FeedbackReason.FALSE_POSITIVE
+        }
+
+        val globalOffset = if (targetCondition != null) {
+            com.example.nailnutri.analysis.PersonalizationCalibrator.recordConditionFeedback(targetCondition, reason)
+            com.example.nailnutri.analysis.PersonalizationCalibrator.thresholdOffset
+        } else {
+            com.example.nailnutri.analysis.PersonalizationCalibrator.recordFeedback(isAccurate)
+        }
         try {
+            val scopedOffsetsJson = json.encodeToString(
+                com.example.nailnutri.analysis.PersonalizationCalibrator.exportConditionOffsets()
+            )
             securePrefs.edit()
                 .putInt("feedback_total_count", com.example.nailnutri.analysis.PersonalizationCalibrator.totalFeedbackCount)
                 .putInt("feedback_positive_count", com.example.nailnutri.analysis.PersonalizationCalibrator.positiveFeedbackCount)
-                .putFloat("calibration_offset", newOffset)
+                .putFloat("calibration_offset", globalOffset)
+                .putString("calibration_condition_offsets", scopedOffsetsJson)
                 .putString("feedback_$resultId", if (isAccurate) "accurate" else "inaccurate")
                 .apply()
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun inferConditionKeyFromSymptom(symptom: String): String? {
+        val s = symptom.lowercase()
+        return when {
+            s.contains("흑색종") || s.contains("melanoma") || s.contains("acral") -> "acral_melanoma"
+            s.contains("흑색선조") || s.contains("melanonychia") -> "melanonychia"
+            s.contains("조갑진균") || s.contains("onychomycosis") -> "onychomycosis"
+            s.contains("조갑박리") || s.contains("onycholysis") -> "onycholysis"
+            s.contains("테리") || s.contains("terry") -> "terrys_nail"
+            s.contains("청색") || s.contains("blue finger") || s.contains("cyanosis") -> "cyanosis"
+            s.contains("곤봉지") || s.contains("clubbing") -> "clubbing"
+            s.contains("함몰") || s.contains("pitting") -> "nail_pitting"
+            s.contains("조갑구만") || s.contains("onychogryphosis") -> "onychogryphosis"
+            s.contains("beau") || s.contains("가로줄") || s.contains("수평 홈") || s.contains("보우선") -> "beaus_lines"
+            s.contains("반월") || s.contains("lunula") -> "lunula_abnormality"
+            s.contains("흰 반점") || s.contains("leukonychia") -> "white_spots"
+            s.contains("세로줄") || s.contains("ridge") -> "vertical_ridges"
+            s.contains("숟가락") || s.contains("koilonychia") -> "spoon_nails"
+            s.contains("창백") || s.contains("pale") -> "pale_nail_bed"
+            s.contains("갈라") || s.contains("brittle") -> "brittle"
+            s.contains("특이사항 없음") || s.contains("건강") -> "healthy"
+            else -> null
         }
     }
 

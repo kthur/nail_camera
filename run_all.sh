@@ -1,56 +1,67 @@
 #!/usr/bin/env bash
 
-# run_all.sh – End‑to‑end pipeline for nail‑disease model
-# -----------------------------------------------------
-# 1) Install Python dependencies (once)
-# 2) Download public datasets
-# 3) Preprocess images
-# 4) Train TensorFlow Lite model
-# 5) Build Android app
-# -----------------------------------------------------
-
+# run_all.sh – End-to-end leakage-free pipeline for nail-disease model
 set -e
 
-# ----- Helpers ---------------------------------------------------
 function echo_step() {
     echo -e "\n=== $1 ==="
 }
 
-# Ensure we are in the project root (where this script lives)
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$SCRIPT_DIR"
 
-# ----- 1) Install Python dependencies -----------------------------
 echo_step "Installing Python dependencies"
 python3 -m pip install --upgrade pip
-python3 -m pip install tensorflow pillow requests python-dotenv huggingface_hub
+python3 -m pip install tensorflow pillow requests python-dotenv huggingface_hub numpy
 
-# ----- 2) Download datasets ---------------------------------------
 echo_step "Downloading datasets"
-python3 scripts/download_nail_datasets.py --dest datasets
+python3 scripts/download_nail_datasets.py --dest datasets --include-laeni
 
-# ----- 3) Preprocess images --------------------------------------
-echo_step "Pre‑processing images"
-python3 scripts/preprocess_nail_data.py --datasets datasets --label_map app/src/main/assets/label_map.json
+echo_step "Pre-processing images (dHash grouped, letterbox, no leakage)"
+python3 scripts/preprocess_nail_data.py \
+    --datasets datasets \
+    --output-dir datasets/split \
+    --label_map app/src/main/assets/label_map.json \
+    --img-size 224 \
+    --resize-mode letterbox \
+    --use-polygon-bbox \
+    --aug-copies 0
 
-# ----- 4) Train the model ----------------------------------------
 echo_step "Training TensorFlow Lite model"
 python3 model_training/train_nail_classifier.py \
     --data_csv datasets/all_nail_data.csv \
     --output_dir app/src/main/assets \
-    --model_name model_v2.tflite \
+    --model_name model_v3.tflite \
+    --arch mobilenet_v2 \
+    --img_size 224 \
+    --resize_mode LETTERBOX \
+    --loss focal \
+    --safety_boost 1.65 \
     --epochs 20 \
     --batch_size 32
 
-# ----- 5) Build Android app --------------------------------------
+echo_step "Verifying contract and calibrating temperature + vector bias"
+python3 scripts/verify_tflite.py \
+    --model app/src/main/assets/model_v3.tflite \
+    --labels app/src/main/assets/model_v3.txt \
+    --val-dir datasets/split/validation \
+    --tta
+
+python3 scripts/calibrate_temperature.py \
+    --model app/src/main/assets/model_v3.tflite \
+    --labels app/src/main/assets/model_v3.txt \
+    --cal-dir datasets/split/validation \
+    --golden-dir datasets/split/test \
+    --resize-mode LETTERBOX \
+    --fit-vector-bias \
+    --tta \
+    --write-sidecar
+
 echo_step "Building Android app (Debug APK)"
-# Use Gradle wrapper if available, otherwise fall back to system gradle
 if [[ -f ./gradlew ]]; then
-    ./gradlew clean assembleDebug
+    ./gradlew testDebugUnitTest assembleDebug
 else
-    gradle clean assembleDebug
+    gradle testDebugUnitTest assembleDebug
 fi
 
 echo_step "Pipeline completed successfully!"
-
-echo "You can find the APK at ./app/build/outputs/apk/debug/"

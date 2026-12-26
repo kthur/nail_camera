@@ -70,7 +70,7 @@ fun SleepAudioScreen(
     }
 
     var isRecording by remember { mutableStateOf(false) }
-    var countdown by remember { mutableIntStateOf(5) }
+    var countdown by remember { mutableIntStateOf(15) }
     var currentDb by remember { mutableStateOf(30f) }
 
     val audioHistory = remember { mutableStateListOf<Float>() }
@@ -151,7 +151,7 @@ fun SleepAudioScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                     
                     Text(
-                        text = if (isRecording) "수면 호흡 음질 분석 중... (${countdown}초)" else "침대 옆 협탁에 기기를 거치하고\n5초간 호흡 또는 코골이 소리를 측정해 보세요",
+                        text = if (isRecording) "수면 호흡 음질 분석 중... (${countdown}초)" else "침대 옆 협탁에 기기를 거치하고\n15초간 호흡 또는 코골이 소리를 측정해 보세요",
                         color = Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
@@ -221,19 +221,27 @@ fun SleepAudioScreen(
                     Button(
                         onClick = {
                             isRecording = true
-                            countdown = 5
+                            countdown = 15
                             audioHistory.clear()
                             recordBufferList.clear()
                             
                             scope.launch {
-                                withContext(Dispatchers.IO) {
-                                    val sampleRate = 8000
-                                    val bufferSize = AudioRecord.getMinBufferSize(
+                                val recordedPair = withContext(Dispatchers.IO) {
+                                    // Match SleepAudioAnalyzer.DEFAULT_SAMPLE_RATE (16kHz); fall back to 8kHz only if unsupported
+                                    val preferredRate = SleepAudioAnalyzer.DEFAULT_SAMPLE_RATE
+                                    val preferredMin = AudioRecord.getMinBufferSize(
+                                        preferredRate,
+                                        AudioFormat.CHANNEL_IN_MONO,
+                                        AudioFormat.ENCODING_PCM_16BIT
+                                    )
+                                    val sampleRate = if (preferredMin > 0) preferredRate else 8000
+                                    val bufferSize = (if (preferredMin > 0) preferredMin else AudioRecord.getMinBufferSize(
                                         sampleRate,
                                         AudioFormat.CHANNEL_IN_MONO,
                                         AudioFormat.ENCODING_PCM_16BIT
-                                    ).coerceAtLeast(1024)
-                                    
+                                    )).coerceAtLeast(2048)
+
+                                    val localSamples = ArrayList<Short>(sampleRate * 16)
                                     val audioRecord = try {
                                         if (ActivityCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                             AudioRecord(
@@ -241,54 +249,58 @@ fun SleepAudioScreen(
                                                 sampleRate,
                                                 AudioFormat.CHANNEL_IN_MONO,
                                                 AudioFormat.ENCODING_PCM_16BIT,
-                                                bufferSize
+                                                bufferSize * 2
                                             )
                                         } else { null }
-                                    } catch (e: Exception) { null }
-                                    
+                                    } catch (_: Exception) { null }
+
                                     val buffer = ShortArray(bufferSize)
+                                    val durationMs = 15000L
+                                    var lastUiUpdateMs = 0L
                                     try {
                                         audioRecord?.startRecording()
-                                        
-                                        val sampleLoops = 25
-                                        for (loop in 0 until sampleLoops) {
-                                            if (!isRecording) break
-                                            
-                                            val read = audioRecord?.read(buffer, 0, bufferSize) ?: 0
+                                        val startMs = System.currentTimeMillis()
+                                        // Continuous read loop with NO delay() so audio frames are never dropped
+                                        while (isRecording && (System.currentTimeMillis() - startMs) < durationMs) {
+                                            val read = audioRecord?.read(buffer, 0, bufferSize) ?: -1
                                             if (read > 0) {
                                                 var sumSq = 0.0
                                                 for (i in 0 until read) {
-                                                    recordBufferList.add(buffer[i])
-                                                    sumSq += (buffer[i].toDouble() * buffer[i].toDouble())
+                                                    val s = buffer[i]
+                                                    localSamples.add(s)
+                                                    sumSq += s.toDouble() * s.toDouble()
                                                 }
-                                                
-                                                val rms = sqrt(sumSq / read)
-                                                val db = (20 * log10(rms + 1e-5)).coerceIn(10.0, 100.0).toFloat()
-                                                currentDb = db
-                                                
-                                                withContext(Dispatchers.Main) {
-                                                    audioHistory.add(db)
+                                                val now = System.currentTimeMillis()
+                                                if (now - lastUiUpdateMs >= 150L) {
+                                                    lastUiUpdateMs = now
+                                                    val rms = sqrt(sumSq / read)
+                                                    val db = (20 * log10(rms + 1e-5)).coerceIn(10.0, 100.0).toFloat()
+                                                    val remainingSec = (((durationMs - (now - startMs)) / 1000L) + 1L).toInt().coerceIn(0, 15)
+                                                    withContext(Dispatchers.Main) {
+                                                        currentDb = db
+                                                        countdown = remainingSec
+                                                        audioHistory.add(db)
+                                                    }
                                                 }
-                                            }
-                                            delay(200)
-                                            
-                                            if (loop % 5 == 0 && loop > 0) {
-                                                countdown--
+                                            } else {
+                                                delay(10)
                                             }
                                         }
                                     } finally {
-                                        try {
-                                            audioRecord?.stop()
-                                        } catch (e: Exception) {}
-                                        try {
-                                            audioRecord?.release()
-                                        } catch (e: Exception) {}
+                                        try { audioRecord?.stop() } catch (_: Exception) {}
+                                        try { audioRecord?.release() } catch (_: Exception) {}
                                     }
+                                    sampleRate to localSamples.toShortArray()
                                 }
-                                
+
                                 isRecording = false
                                 val resultId = withContext(Dispatchers.IO) {
-                                    val res = SleepAudioAnalyzer.analyzeAudioBuffer(recordBufferList.toShortArray(), "sleep_snoring_record.wav")
+                                    val (actualSampleRate, samples) = recordedPair
+                                    val res = SleepAudioAnalyzer.analyzeAudioBuffer(
+                                        audioSamples = samples,
+                                        imagePath = "sleep_snoring_record.wav",
+                                        sampleRate = actualSampleRate
+                                    )
                                     repository.saveResult(res)
                                     res.id
                                 }
@@ -300,7 +312,7 @@ fun SleepAudioScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC084FC))
                     ) {
                         Text(
-                            text = if (isRecording) "진단 음향 채집 중..." else "5초 꿀잠 수면 분석 체험",
+                            text = if (isRecording) "진단 음향 채집 중..." else "15초 수면 호흡 분석 시작",
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)

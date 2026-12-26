@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -13,6 +12,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -40,7 +40,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.nailnutri.analysis.ConjunctivaAnalyzer
 import com.example.nailnutri.data.DataRepository
+import com.example.nailnutri.ui.scan.ImageCaptureProcessor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -169,17 +172,30 @@ fun AnemiaScanScreen(
                                 .build()
                                 
                             val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
-                            
-                            try {
-                                cameraProvider.unbindAll()
-                                cameraProvider.bindToLifecycle(
-                                    lifecycleOwner,
-                                    cameraSelector,
-                                    preview,
-                                    imageCapture
-                                )
-                            } catch (e: Exception) {
-                                e.printStackTrace()
+
+                            previewView.post {
+                                try {
+                                    cameraProvider.unbindAll()
+                                    val viewPort = previewView.viewPort
+                                    val cap = imageCapture
+                                    if (viewPort != null && cap != null) {
+                                        val group = UseCaseGroup.Builder()
+                                            .addUseCase(preview)
+                                            .addUseCase(cap)
+                                            .setViewPort(viewPort)
+                                            .build()
+                                        cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, group)
+                                    } else {
+                                        cameraProvider.bindToLifecycle(
+                                            lifecycleOwner,
+                                            cameraSelector,
+                                            preview,
+                                            imageCapture
+                                        )
+                                    }
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                }
                             }
                         }, ContextCompat.getMainExecutor(ctx))
                         
@@ -192,10 +208,14 @@ fun AnemiaScanScreen(
                     val canvasWidth = size.width
                     val canvasHeight = size.height
                     
-                    val boxWidth = canvasWidth * 0.7f
-                    val boxHeight = canvasHeight * 0.15f
-                    val left = (canvasWidth - boxWidth) / 2
-                    val top = (canvasHeight - boxHeight) * 0.65f
+                    val boxLeft = size.width * com.example.nailnutri.analysis.ConjunctivaAnalyzer.ROI_X_MIN
+                    val boxRight = size.width * com.example.nailnutri.analysis.ConjunctivaAnalyzer.ROI_X_MAX
+                    val boxTop = size.height * com.example.nailnutri.analysis.ConjunctivaAnalyzer.ROI_Y_MIN
+                    val boxBottom = size.height * com.example.nailnutri.analysis.ConjunctivaAnalyzer.ROI_Y_MAX
+                    val boxWidth = boxRight - boxLeft
+                    val boxHeight = boxBottom - boxTop
+                    val left = boxLeft
+                    val top = boxTop
                     
                     drawRoundRect(
                         color = Color.Red,
@@ -251,11 +271,25 @@ fun AnemiaScanScreen(
                                     object : ImageCapture.OnImageSavedCallback {
                                         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                                             scope.launch {
-                                                val bitmap = BitmapFactory.decodeFile(photoFile.absolutePath)
-                                                val analysis = ConjunctivaAnalyzer.analyze(bitmap, photoFile.absolutePath)
-                                                if (analysis.symptoms.any { it.contains("조도 부적합") }) {
+                                                val analysis = withContext(Dispatchers.Default) {
+                                                    val bitmap = ImageCaptureProcessor.decodeRotatedAndDownsampled(
+                                                        photoFile.absolutePath,
+                                                        targetMaxDim = 1080
+                                                    ) ?: return@withContext null
+                                                    try {
+                                                        ConjunctivaAnalyzer.analyze(bitmap, photoFile.absolutePath)
+                                                    } finally {
+                                                        bitmap.recycle()
+                                                    }
+                                                }
+                                                if (analysis == null) {
                                                     isAnalyzing = false
-                                                    snackbarHostState.showSnackbar("조도 부적합: 촬영 환경의 조도를 확인해 주세요.")
+                                                    photoFile.delete()
+                                                    snackbarHostState.showSnackbar("이미지 디코딩에 실패했습니다. 다시 촬영해 주세요.")
+                                                } else if (analysis.symptoms.any { it.contains("조도 부적합") || it.contains("결막 미감지") }) {
+                                                    isAnalyzing = false
+                                                    photoFile.delete()
+                                                    snackbarHostState.showSnackbar(analysis.overallAdvice)
                                                 } else {
                                                     repository.saveResult(analysis)
                                                     isAnalyzing = false

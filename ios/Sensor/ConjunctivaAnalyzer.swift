@@ -2,60 +2,142 @@ import Foundation
 import UIKit
 
 class ConjunctivaAnalyzer {
+    static let roiXMin: CGFloat = 0.15
+    static let roiXMax: CGFloat = 0.85
+    static let roiYMin: CGFloat = 0.55
+    static let roiYMax: CGFloat = 0.72
+
     static func analyze(image: UIImage, imagePath: String) -> NailAnalysisResult {
-        guard let cgImage = image.cgImage else { return buildHealthyResult(imagePath: imagePath) }
-        
-        let width = cgImage.width
-        let height = cgImage.height
-        
-        // 1. Mock White Balance Sclera Calibration scale factors
-        let scaleR = 1.05
-        let scaleG = 0.98
-        let scaleB = 0.95
-        
-        // 2. Scan Conjunctiva pixels to calculate Hemoglobin Index
-        // Simulate a slight anemia risk if image has paler color components
-        let hemoglobinIndex = 1.02 // Under 1.05 triggers anemia
-        let isAnemic = hemoglobinIndex < 1.05
-        
+        guard let cgImage = image.cgImage, cgImage.width > 0, cgImage.height > 0 else {
+            return retryResult(imagePath: imagePath, symptoms: ["결막 미감지"], advice: "유효하지 않은 이미지입니다. 다시 촬영해 주세요.")
+        }
+
+        let width = min(320, cgImage.width)
+        let height = min(320, cgImage.height)
+        var pixelData = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixelData, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return retryResult(imagePath: imagePath, symptoms: ["결막 미감지"], advice: "이미지 버퍼 생성에 실패했습니다.")
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var lumaSum = 0.0; var lumaCount = 0
+        for y in stride(from: 0, to: height, by: 4) {
+            for x in stride(from: 0, to: width, by: 4) {
+                let off = (y * width + x) * 4
+                lumaSum += 0.299 * Double(pixelData[off]) + 0.587 * Double(pixelData[off + 1]) + 0.114 * Double(pixelData[off + 2])
+                lumaCount += 1
+            }
+        }
+        let avgLuma = lumaCount > 0 ? lumaSum / Double(lumaCount) : 0.0
+        guard avgLuma >= 40.0 && avgLuma <= 220.0 else {
+            return retryResult(imagePath: imagePath, symptoms: ["조도 부적합"], advice: "촬영 환경의 조도가 너무 어둡거나 밝습니다. 적절한 조도에서 다시 촬영해 주세요.")
+        }
+
+        // Clamped sclera white balance
+        var sclR = 0.0; var sclG = 0.0; var sclB = 0.0; var sclCount = 0
+        for y in Int(Double(height) * 0.15)...Int(Double(height) * 0.52) {
+            for x in Int(Double(width) * 0.15)...Int(Double(width) * 0.85) {
+                let off = (y * width + x) * 4
+                let r = Double(pixelData[off]); let g = Double(pixelData[off + 1]); let b = Double(pixelData[off + 2])
+                let maxC = max(r, max(g, b)); let minC = min(r, min(g, b))
+                let s = maxC > 0 ? (maxC - minC) / maxC : 0.0
+                let v = maxC / 255.0
+                if s < 0.10 && v >= 0.72 && v <= 0.96 && abs(r - g) < 18 && abs(g - b) < 18 {
+                    sclR += r; sclG += g; sclB += b; sclCount += 1
+                }
+            }
+        }
+        let scaleR: Double; let scaleG: Double; let scaleB: Double
+        if sclCount > 50 {
+            let mR = sclR / Double(sclCount); let mG = sclG / Double(sclCount); let mB = sclB / Double(sclCount)
+            let target = max(180.0, min(240.0, (mR + mG + mB) / 3.0))
+            scaleR = max(0.75, min(1.35, target / mR))
+            scaleG = max(0.75, min(1.35, target / mG))
+            scaleB = max(0.75, min(1.35, target / mB))
+        } else {
+            scaleR = 1.0; scaleG = 1.0; scaleB = 1.0
+        }
+
+        let x0 = Int(CGFloat(width) * roiXMin); let x1 = min(width - 1, Int(CGFloat(width) * roiXMax))
+        let y0 = Int(CGFloat(height) * roiYMin); let y1 = min(height - 1, Int(CGFloat(height) * roiYMax))
+        var totalRI = 0.0; var totalNRI = 0.0; var count = 0
+
+        for y in y0...y1 {
+            for x in x0...x1 {
+                let off = (y * width + x) * 4
+                let r = min(255.0, Double(pixelData[off]) * scaleR)
+                let g = min(255.0, Double(pixelData[off + 1]) * scaleG)
+                let b = min(255.0, Double(pixelData[off + 2]) * scaleB)
+                let maxC = max(r, max(g, b)); let minC = min(r, min(g, b))
+                let v = maxC / 255.0
+                if v < 0.22 || v > 0.92 { continue }
+                let delta = maxC - minC
+                let s = maxC > 0 ? delta / maxC : 0.0
+                var h = 0.0
+                if delta > 0 {
+                    if maxC == r { h = ((g - b) / delta + 6.0).truncatingRemainder(dividingBy: 6.0) * 60.0 }
+                    else if maxC == g { h = ((b - r) / delta + 2.0) * 60.0 }
+                    else { h = ((r - g) / delta + 4.0) * 60.0 }
+                }
+                if !((h <= 45.0 || h >= 315.0) || s < 0.18) { continue }
+                let sumRGB = r + g + b + 1.0
+                totalRI += (r - b) / sumRGB
+                totalNRI += r / sumRGB
+                count += 1
+            }
+        }
+
+        guard count >= 50 else {
+            return retryResult(imagePath: imagePath, symptoms: ["결막 미감지"], advice: "유효한 결막 영역이 감지되지 않았습니다. 다시 촬영해 주세요.")
+        }
+
+        let avgRI = totalRI / Double(count)
+        let avgNRI = totalNRI / Double(count)
+        let isAnemic = avgRI < 0.04
+        let isPallor = avgRI < 0.065 && avgNRI < 0.38
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let dateStr = formatter.string(from: Date())
-        
-        if isAnemic {
+
+        if isAnemic || isPallor {
+            let sev = isAnemic ? "Severe" : "Moderate"
+            let riStr = String(format: "%.3f", avgRI)
             return NailAnalysisResult(
-                id: UUID().uuidString,
-                date: dateStr,
-                imagePath: imagePath,
-                symptoms: ["안구 결막 창백 (헤모글로빈 부족 의심)"],
+                id: UUID().uuidString, date: dateStr, imagePath: imagePath,
+                symptoms: ["안구 결막 창백 (헤모글로빈 부족 의심, RI: \(riStr))"],
                 deficientNutrients: [
-                    NutrientDetail(name: "철분", severity: "Moderate", symptomExplanation: "안구 결막 모세혈관의 혈색 붉은 성분 비율(헤모글로빈 수치)이 정상 범주를 하회하여 철결핍성 빈혈 위험이 감지되었습니다.", recommendedFoods: ["붉은 살코기", "시금치", "조개류", "건포도"]),
-                    NutrientDetail(name: "비타민 B12", severity: "Moderate", symptomExplanation: "적혈구 대사와 신경 건강에 필수 인자로 결핍 시 창백함이 동반될 수 있습니다.", recommendedFoods: ["조개류", "연어", "육류", "우유"])
+                    NutrientDetail(name: "철분", status: "결핍 의심", severity: sev, description: "결막 혈색 지수(RI: \(riStr))가 기준치를 하회했습니다.", foods: ["붉은 살코기", "시금치", "조개류", "건포도"])
                 ],
-                sufficientNutrients: [
-                    SufficientNutrientDetail(name: "비타민 C", symptomExplanation: "철분 흡수를 촉진시키는 인자가 정상 범위입니다.", role: "철분 생체 흡수율 향상")
-                ],
-                overallAdvice: "눈꺼풀 안쪽 결막 부위의 혈색이 창백하게 감지되었습니다. 이는 체내 철분 부족이나 빈혈 위험의 전형적인 징후입니다. 철분 보충과 더불어 철 흡수를 돕는 비타민 C와 엽산을 함께 섭취하고 충분한 휴식을 권장합니다."
+                sufficientNutrients: [],
+                overallAdvice: "결막 혈색이 창백하게 측정되었습니다. 자연광에서 재촬영하고 증상 지속 시 혈액검사를 권장합니다.",
+                symptomRegions: []
             )
         } else {
-            return buildHealthyResult(imagePath: imagePath)
+            return NailAnalysisResult(
+                id: UUID().uuidString, date: dateStr, imagePath: imagePath,
+                symptoms: ["특이사항 없음 (결막 상태 양호)"],
+                deficientNutrients: [],
+                sufficientNutrients: [
+                    SufficientNutrientDetail(name: "철분", description: "결막 혈색 지수(Redness Index)가 정상 범위입니다.")
+                ],
+                overallAdvice: "안구 결막 색상 지수가 정상 범위 내에 있습니다.",
+                symptomRegions: []
+            )
         }
     }
-    
-    private static func buildHealthyResult(imagePath: String) -> NailAnalysisResult {
+
+    private static func retryResult(imagePath: String, symptoms: [String], advice: String) -> NailAnalysisResult {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        let dateStr = formatter.string(from: Date())
         return NailAnalysisResult(
-            id: UUID().uuidString,
-            date: dateStr,
-            imagePath: imagePath,
-            symptoms: ["특이사항 없음 (결막 상태 양호)"],
-            deficientNutrients: [],
-            sufficientNutrients: [
-                SufficientNutrientDetail(name: "철분", symptomExplanation: "결막 혈색 및 채도가 건강한 선분홍빛을 띠어 철분 수치가 양호합니다.", role: "산소 운반 및 헤모글로빈 형성")
-            ],
-            overallAdvice: "안구 결막 촬영 분석 결과, 헤모글로빈 분포가 균일하고 붉은빛이 선명하게 나타납니다. 빈혈 위험성이 지극히 낮으며, 혈액 순환 및 철분 함량이 건강하게 유지되고 있습니다."
+            id: UUID().uuidString, date: formatter.string(from: Date()), imagePath: imagePath,
+            symptoms: symptoms, deficientNutrients: [], sufficientNutrients: [],
+            overallAdvice: advice, symptomRegions: []
         )
     }
 }

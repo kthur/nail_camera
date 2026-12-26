@@ -1,183 +1,84 @@
-# nail_camera
+# nail_camera (NailNutri)
 
 ## Overview
-This Android app captures nail images, extracts features, and uses a TensorFlow Lite model (combined with a LLM) to provide nail‑health insights.
+NailNutri captures nail images and auxiliary sensor signals (conjunctiva, PPG, LFA kit, sleep audio, voice), combining an on-device calibrated TensorFlow Lite classifier, computer-vision feature extraction, and optional Gemini / Gemma multimodal reasoning to provide health & nutrition screening guidance.
 
-## New Dataset Integration & Model Retraining
-We now support automatic download, preprocessing, and retraining using four public nail‑disease datasets:
-1. **DermNet NZ – Nail Images** (~300 images)
-2. **ISIC Archive – Nail Images** (~1,200 images)
-3. **Roboflow – Nail Disease Detection** (~2,500 images)
-4. **Hugging Face – onychomycosis** (~1,000 images)
-
-The workflow adds three scripts under `scripts/` and a training script under `model_training/`.
+## End-to-End Leakage-Free Training Pipeline
+The training workflow now supports:
+- **`kattab-rama98/Nail_Disease_Segmented_Dataset`** (CC-BY-4.0, 7 classes with LabelMe polygon ROI annotations)
+- Optional **`Laeni/FingerNail_disease_Dataset`** (Apache-2.0, `beau_lines`, `koilonychia`, `muehrckes_lines`)
+- Optional Kaggle / ISIC / Roboflow mirrors (when API keys are provided in `.env`)
 
 ### Prerequisites
-- **Python 3.9+**
-- pip packages (install once):
+- **Python 3.10+**
+- Packages:
 ```bash
-pip install tensorflow pillow requests python-dotenv huggingface_hub
+pip install tensorflow pillow requests python-dotenv huggingface_hub numpy scipy scikit-learn
 ```
-- **Android SDK** and Gradle for building the app.
-- (Optional) API keys for ISIC and Roboflow – place them in a `.env` file at the project root:
-```
-ISIC_API_KEY=your_isic_key
-ROBOFLOW_API_KEY=your_roboflow_key
-```
+- **Android SDK** and JDK 17+ / Gradle for building and testing the app.
 
-### Quick Start with Bash Script
-A convenience script `run_all.sh` automates the whole pipeline.
+### Quick Start
 ```bash
-# Make the script executable (once)
 chmod +x run_all.sh
-
-# Run the end‑to‑end pipeline
 ./run_all.sh
 ```
-The script performs the following steps automatically:
-1. Installs required Python dependencies.
-2. Downloads the four public nail‑disease datasets.
-3. Preprocesses images (resize, augment, generate unified CSV).
-4. Trains a MobileNetV2 TFLite model (`model_v2.tflite`).
-5. Builds the Android app (debug APK).
 
-If you prefer manual control, the individual commands are:
+Or run each step manually:
 ```bash
-# 1. Install dependencies (run once)
-python3 -m pip install --upgrade pip
-python3 -m pip install tensorflow pillow requests python-dotenv huggingface_hub
+# 1. Download datasets (Hugging Face CC-BY-4.0 + optional Apache-2.0)
+python3 scripts/download_nail_datasets.py --dest datasets --include-laeni
 
-# 2. Download datasets
-python3 scripts/download_nail_datasets.py --dest datasets
+# 2. Preprocess (dHash near-duplicate grouping, LabelMe polygon bbox crop, letterbox square padding)
+python3 scripts/preprocess_nail_data.py \
+    --datasets datasets \
+    --output-dir datasets/split \
+    --label_map app/src/main/assets/label_map.json \
+    --img-size 224 \
+    --resize-mode letterbox \
+    --use-polygon-bbox \
+    --aug-copies 0
 
-# 3. Preprocess images
-python3 scripts/preprocess_nail_data.py --datasets datasets --label_map app/src/main/assets/label_map.json
-
-# 4. Train the model
+# 3. Train (honors `split` column, safety-aware weights, illumination aug, BN-frozen fine-tuning, Focal Loss)
 python3 model_training/train_nail_classifier.py \
     --data_csv datasets/all_nail_data.csv \
     --output_dir app/src/main/assets \
-    --model_name model_v2.tflite \
+    --model_name model_v3.tflite \
+    --arch mobilenet_v2 \
+    --img_size 224 \
+    --resize_mode LETTERBOX \
+    --loss focal \
+    --safety_boost 1.65 \
     --epochs 20 \
     --batch_size 32
 
-# 5. Build the Android app (Debug APK)
-./gradlew clean assembleDebug  # or `gradle clean assembleDebug`
+# 4. Verify contract/Macro-F1/ECE/SafetyRecall and fit temperature + vector bias sidecars
+python3 scripts/verify_tflite.py \
+    --model app/src/main/assets/model_v3.tflite \
+    --labels app/src/main/assets/model_v3.txt \
+    --val-dir datasets/split/validation \
+    --tta
+
+python3 scripts/calibrate_temperature.py \
+    --model app/src/main/assets/model_v3.tflite \
+    --labels app/src/main/assets/model_v3.txt \
+    --cal-dir datasets/split/validation \
+    --golden-dir datasets/split/test \
+    --resize-mode LETTERBOX \
+    --fit-vector-bias \
+    --tta \
+    --write-sidecar
+
+# 5. Unit tests & Debug APK
+./gradlew testDebugUnitTest assembleDebug
 ```
 
-### Project Structure (relevant parts)
-```
-project_root/
-│   README.md
-│   run_all.sh                # end‑to‑end Bash pipeline
-├─ app/
-│   └─ src/main/java/com/example/nailnutri/analysis/TFLiteClassifier.kt   # updated for dynamic model + GPU
-│   └─ src/main/java/com/example/nailnutri/util/ModelVersionProvider.kt   # new utility
-│   └─ src/main/assets/label_map.json                                 # unified label mapping
-│   └─ src/main/assets/model_v2.tflite   # generated by training script
-│   └─ src/main/assets/model_version.txt # created by training script
-├─ scripts/
-│   ├─ download_nail_datasets.py   # downloads the 4 public datasets
-│   └─ preprocess_nail_data.py     # resizing & augmentation
-└─ model_training/
-    └─ train_nail_classifier.py    # TensorFlow Lite training pipeline
-```
+## Key Sidecar Assets (`app/src/main/assets/`)
+- `model_version.txt`: active version (e.g., `v3`)
+- `model_v3.tflite` / `model_v3.txt`: model binary and ordered class labels
+- `model_v3_norm.txt`: input normalization (`MINUS_ONE_TO_ONE`, `ZERO_TO_ONE`, or `RAW_0_255`)
+- `model_v3_temp.txt`: fitted temperature scalar
+- `model_v3_calibration.json`: `temperature`, `class_biases`, `resize_mode`, `ood_max_prob_threshold`, `recommended_thresholds`, and golden-set metrics (all consumed by `ModelVersionProvider` and `TFLiteClassifier`)
+- `nail_roi_v1.tflite` / `nail_roi_v1_metrics.json`: 1-stage `192×192` MobileNetV2-UNet nail ROI segmenter (`LETTERBOX`, `MINUS_ONE_TO_ONE`, FP16) consumed by `NailRoiDetector`
 
----
-### Troubleshooting
-- **Missing API keys** – The download script will skip ISIC/Roboflow if no key is provided.
-- **GPU not available** – `TFLiteClassifier` falls back to CPU automatically.
-- **Out‑of‑memory on training** – Reduce `--batch_size` or train on a machine with more RAM.
-
----
-Enjoy the richer dataset and higher‑accuracy model!
-
-## Overview
-This Android app captures nail images, extracts features, and uses a TensorFlow Lite model (combined with a LLM) to provide nail‑health insights.
-
-## New Dataset Integration & Model Retraining
-We now support automatic download, preprocessing, and retraining using four public nail‑disease datasets:
-1. **DermNet NZ – Nail Images** (~300 images)
-2. **ISIC Archive – Nail Images** (~1,200 images)
-3. **Roboflow – Nail Disease Detection** (~2,500 images)
-4. **Hugging Face – onychomycosis** (~1,000 images)
-
-The workflow adds three scripts under `scripts/` and a training script under `model_training/`.
-
-### Prerequisites
-- **Python 3.9+**
-- pip packages (install once):
-```bash
-pip install tensorflow pillow requests python-dotenv huggingface_hub
-```
-- **Android SDK** and Gradle for building the app.
-- (Optional) API keys for ISIC and Roboflow – place them in a `.env` file at the project root:
-```
-ISIC_API_KEY=your_isic_key
-ROBOFLOW_API_KEY=your_roboflow_key
-```
-
-### Step‑by‑Step Instructions
-1. **Download datasets**
-   ```bash
-   python scripts/download_nail_datasets.py --dest datasets
-   ```
-   The script creates `datasets/dermnet`, `datasets/isic`, `datasets/roboflow`, and `datasets/huggingface` with an `images/` subfolder for each.
-
-2. **Preprocess images**
-   ```bash
-   python scripts/preprocess_nail_data.py --datasets datasets --label_map app/src/main/assets/label_map.json
-   ```
-   - Images are resized to **150×200** (matching the on‑device extractor).
-   - Light augmentations (horizontal flip, brightness jitter) are applied.
-   - A `labels.csv` is generated per source and merged into `datasets/all_nail_data.csv`.
-
-3. **Train the TFLite model**
-   ```bash
-   python model_training/train_nail_classifier.py \
-       --data_csv datasets/all_nail_data.csv \
-       --output_dir app/src/main/assets \
-       --model_name model_v2.tflite \
-       --epochs 20 \
-       --batch_size 32
-   ```
-   The script:
-   - Loads the merged CSV, finds the processed images, builds a MobileNetV2 classifier.
-   - Saves `model_v2.tflite`, `nail_classifier.txt` (label list), and `model_version.txt` (e.g., `v2`).
-   - Uses TensorFlow Lite optimization for a small on‑device footprint.
-
-4. **Rebuild the Android app**
-   ```bash
-   ./gradlew clean assembleDebug
-   ```
-   The app will automatically pick up `model_v2.tflite` via `ModelVersionProvider`, and inference will run on the GPU delegate if the device supports it.
-
-5. **Run the app**
-   Install the generated APK on a device, capture nail images, and view the enhanced health analysis.
-
-## Project Structure (relevant parts)
-```
-project_root/
-│   README.md
-│   ...
-├─ app/
-│   └─ src/main/java/com/example/nailnutri/analysis/TFLiteClassifier.kt   # updated for dynamic model + GPU
-│   └─ src/main/java/com/example/nailnutri/util/ModelVersionProvider.kt   # new utility
-│   └─ src/main/assets/label_map.json                                 # unified label mapping
-│   └─ src/main/assets/model_v2.tflite   # generated by training script
-│   └─ src/main/assets/model_version.txt # created by training script
-├─ scripts/
-│   ├─ download_nail_datasets.py   # downloads the 4 public datasets
-│   └─ preprocess_nail_data.py     # resizing & augmentation
-└─ model_training/
-    └─ train_nail_classifier.py    # TensorFlow Lite training pipeline
-```
-
----
-### Troubleshooting
-- **Missing API keys** – The download script will skip ISIC/Roboflow if no key is provided.
-- **GPU not available** – `TFLiteClassifier` falls back to CPU automatically.
-- **Out‑of‑memory on training** – Reduce `--batch_size` or train on a machine with more RAM.
-
----
-Enjoy the richer dataset and higher‑accuracy model!
+## Pending Cross-Machine Verification
+See [docs/NEXT_MACHINE_CHECKLIST.md](docs/NEXT_MACHINE_CHECKLIST.md) for items blocked by this workstation's environment (JDK 17 / Android SDK 36 Gradle tests & device smoke tests, Colab/GPU Phase D backbone matrix, macOS/Xcode Phase E CoreML export, and `nail_roi_v1` / `Laeni` follow-ups).

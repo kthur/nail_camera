@@ -46,6 +46,55 @@ def download_alternative_kaggle(dest: Path):
     except Exception as e:
         print(f"[-] Kaggle download failed for {dataset_slug}: {e}", flush=True)
 
+def download_kattab_hf(dest: Path):
+    """Download CC-BY-4.0 kattab-rama98/Nail_Disease_Segmented_Dataset from Hugging Face."""
+    install_package("huggingface_hub")
+    from huggingface_hub import hf_hub_download
+    repo_id = "kattab-rama98/Nail_Disease_Segmented_Dataset"
+    print(f"[*] Downloading {repo_id} from Hugging Face...", flush=True)
+    try:
+        rar_path = Path(hf_hub_download(
+            repo_id=repo_id,
+            filename="Nail Disease Dataset.rar",
+            repo_type="dataset",
+            local_dir=str(dest),
+        ))
+        print(f"[+] Downloaded archive: {rar_path} ({rar_path.stat().st_size / 1e6:.1f} MB)", flush=True)
+    except Exception as e:
+        print(f"[-] Failed to download {repo_id}: {e}", flush=True)
+
+
+def download_laeni_hf(dest: Path):
+    """Download Apache-2.0 Laeni/FingerNail_disease_Dataset (beau_lines, koilonychia, muehrckes_lines)."""
+    install_package("huggingface_hub")
+    from huggingface_hub import snapshot_download
+    repo_id = "Laeni/FingerNail_disease_Dataset"
+    print(f"[*] Downloading {repo_id} from Hugging Face...", flush=True)
+    try:
+        cache_dir = Path(snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=str(dest / "raw"),
+        ))
+        images_dir = dest / "images"
+        ensure_dir(images_dir)
+        copied = 0
+        for split_dir in ("train", "val", "validation", "test"):
+            sp = cache_dir / split_dir
+            if not sp.exists():
+                continue
+            for cls_dir in sorted(d for d in sp.iterdir() if d.is_dir()):
+                out_cls = images_dir / cls_dir.name
+                ensure_dir(out_cls)
+                for f in cls_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
+                        shutil.copy2(f, out_cls / f.name)
+                        copied += 1
+        print(f"[+] Laeni HF dataset: organized {copied} images into {images_dir}", flush=True)
+    except Exception as e:
+        print(f"[-] Failed to download {repo_id}: {e}", flush=True)
+
+
 def download_isic(dest: Path, api_key: str):
     print("[*] Querying ISIC Archive API v2...", flush=True)
     search_url = "https://api.isic-archive.com/api/v2/images"
@@ -141,15 +190,19 @@ def download_huggingface(dest: Path):
 def main():
     parser = argparse.ArgumentParser(description="Download nail disease datasets")
     parser.add_argument("--dest", type=str, default="../datasets", help="Destination folder (relative to script)")
+    parser.add_argument("--include-laeni", action="store_true", help="Also fetch Apache-2.0 Laeni dataset")
     args = parser.parse_args()
     base = Path(__file__).parent.parent / args.dest
-    
+
     sources = {
+        "kattab_segmented": download_kattab_hf,
         "DermNet_KaggleAlternative": download_alternative_kaggle,
         "ISIC": download_isic,
         "Roboflow_Mirror": download_roboflow,
         "HuggingFace": download_huggingface,
     }
+    if args.include_laeni:
+        sources["laeni_hf"] = download_laeni_hf
     
     api_key_isic = os.getenv("ISIC_API_KEY", "")
     for name, func in sources.items():

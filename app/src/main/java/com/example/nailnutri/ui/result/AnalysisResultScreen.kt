@@ -2,7 +2,6 @@
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,7 +37,11 @@ import com.example.nailnutri.viewmodel.MainViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.example.nailnutri.data.NailAnalysisResult
+import com.example.nailnutri.data.NutrientId
+import com.example.nailnutri.data.NutritionTaxonomy
+import com.example.nailnutri.data.SeverityLevel
 import com.example.nailnutri.theme.*
+import com.example.nailnutri.ui.scan.ImageCaptureProcessor
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -316,7 +319,7 @@ fun shareResult(context: Context, result: NailAnalysisResult) {
     if (result.deficientNutrients.isNotEmpty()) {
         sb.appendLine("⚠️ 결핍 영양소:")
         result.deficientNutrients.forEach { nutrient ->
-            val severity = if (nutrient.severity.lowercase() == "severe") "심각 결핍" else "경미 결핍"
+            val severity = NutritionTaxonomy.severityLabelKo(nutrient.severity)
             sb.appendLine("  • ${nutrient.name} [$severity]")
             sb.appendLine("    ${nutrient.symptomExplanation}")
             if (nutrient.recommendedFoods.isNotEmpty()) {
@@ -402,26 +405,23 @@ fun ResultHeader(result: NailAnalysisResult) {
             if (file.exists()) {
                 val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, result.imagePath) {
                     value = withContext(Dispatchers.IO) {
-                        try {
-                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeFile(file.absolutePath, bounds)
-                            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                            val sampleSize = when {
-                                maxDim > 2048 -> 4
-                                maxDim > 1024 -> 2
-                                else -> 1
-                            }
-                            val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                            BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
-                        } catch (e: Exception) {
-                            null
-                        }
+                        ImageCaptureProcessor.decodeRotatedAndDownsampled(file.absolutePath, targetMaxDim = 1280)
                     }
                 }
                 bitmap?.let { b ->
                     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                         val widthPx = constraints.maxWidth.toFloat()
                         val heightPx = constraints.maxHeight.toFloat()
+
+                        // Match ContentScale.Crop transform so SymptomRegion boxes stay aligned with pixels
+                        val imgW = b.width.toFloat().coerceAtLeast(1f)
+                        val imgH = b.height.toFloat().coerceAtLeast(1f)
+                        val scale = maxOf(widthPx / imgW, heightPx / imgH)
+                        val drawnW = imgW * scale
+                        val drawnH = imgH * scale
+                        val offsetX = (widthPx - drawnW) / 2f
+                        val offsetY = (heightPx - drawnH) / 2f
+                        val density = androidx.compose.ui.platform.LocalDensity.current
                         
                         Image(
                             bitmap = b.asImageBitmap(),
@@ -433,10 +433,10 @@ fun ResultHeader(result: NailAnalysisResult) {
                         // Canvas to draw localized symptom regions
                         androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
                             result.symptomRegions.forEach { region ->
-                                val left = region.xMin * widthPx
-                                val top = region.yMin * heightPx
-                                val right = region.xMax * widthPx
-                                val bottom = region.yMax * heightPx
+                                val left = (offsetX + region.xMin * drawnW).coerceIn(0f, widthPx)
+                                val top = (offsetY + region.yMin * drawnH).coerceIn(0f, heightPx)
+                                val right = (offsetX + region.xMax * drawnW).coerceIn(left + 4f, widthPx)
+                                val bottom = (offsetY + region.yMax * drawnH).coerceIn(top + 4f, heightPx)
                                 
                                 drawRect(
                                     color = Color(0xFFFF5252),
@@ -454,21 +454,29 @@ fun ResultHeader(result: NailAnalysisResult) {
                         
                         // Absolute text badges for each region
                         result.symptomRegions.forEach { region ->
-                            val leftDp = maxWidth * region.xMin
-                            val topDp = (maxHeight * region.yMin) - 24.dp
+                            val leftPx = (offsetX + region.xMin * drawnW).coerceIn(4f, (widthPx - 60f).coerceAtLeast(4f))
+                            val topPx = (offsetY + region.yMin * drawnH).coerceIn(0f, heightPx)
+                            val leftDp = with(density) { leftPx.toDp() }
+                            val topDp = (with(density) { topPx.toDp() }) - 24.dp
                             
                             val displayLabel = when (region.label) {
                                 "white_spots_region_1" -> "아연 결핍성 흰 반점 의심 영역"
                                 "white_spots_region_2" -> "네일 판 내 백색 반점 지점"
                                 "vertical_ridges_region" -> "세로 홈/요철 시작 부위"
+                                "nail_pitting_region" -> "손톱 미세 함몰 의심 부위"
                                 "spoon_nails_region_1" -> "중앙 요함 및 숟가락형 변형 영역"
                                 "spoon_nails_region_2" -> "손톱 판 가장자리 들뜸 의심 지점"
+                                "pale_nail_bed_region" -> "창백한 네일베드 / 저혈색 영역"
+                                "cyanosis_region" -> "청색/저혈색 의심 영역"
                                 "brittle_region" -> "손톱 끝 갈라짐 및 깨짐 취약 부위"
                                 "beaus_lines_region" -> "보우선 (가로 홈)"
                                 "lunula_abnormality_region" -> "반월 이상/소실"
                                 "onychomycosis_region_1" -> "진균 감염성 변색 및 박리 의심 영역"
                                 "onychomycosis_region_2" -> "가장자리 황태/비후 의심 지점"
                                 "melanonychia_region" -> "멜라닌 색소 과다 침착 세로 띠"
+                                "acral_melanoma_region" -> "피부과 확인 필요 색소 병변"
+                                "onycholysis_region" -> "조갑박리증(들뜸) 의심 영역"
+                                "terrys_nail_region" -> "테리 손톱(근위부 창백) 의심 영역"
                                 else -> region.label
                             }
                             
@@ -560,19 +568,28 @@ fun ResultHeader(result: NailAnalysisResult) {
 @Composable
 fun NutrientLevelChart(result: NailAnalysisResult) {
     // Generate nutrient prediction levels based on results for graphic display
-    val keyNutrients = listOf("Zinc (아연)", "Iron (철분)", "Biotin (비오틴)", "Calcium (칼슘)")
+    val keyNutrients = listOf(
+        NutrientId.ZINC to "Zinc (아연)",
+        NutrientId.IRON to "Iron (철분)",
+        NutrientId.BIOTIN to "Biotin (비오틴)",
+        NutrientId.CALCIUM to "Calcium (칼슘)"
+    )
     val levels = remember(result) {
-        keyNutrients.map { name ->
-            val shortName = name.split(" ")[0].lowercase()
-            // Check if is deficient
-            val def = result.deficientNutrients.find { it.name.lowercase().contains(shortName) }
+        keyNutrients.map { (id, label) ->
+            // Match both Korean and English names and unify "High"/"Severe" severities
+            val def = result.deficientNutrients.find { NutritionTaxonomy.matchesNutrient(it.name, id) }
             val level = if (def != null) {
-                if (def.severity.lowercase() == "severe") 25 else 55
+                when (NutritionTaxonomy.parseSeverity(def.severity)) {
+                    SeverityLevel.SEVERE -> 25
+                    SeverityLevel.MODERATE -> 55
+                    SeverityLevel.MILD -> 62
+                    SeverityLevel.NONE -> 75
+                }
             } else {
-                val suf = result.sufficientNutrients.find { it.name.lowercase().contains(shortName) }
+                val suf = result.sufficientNutrients.find { NutritionTaxonomy.matchesNutrient(it.name, id) }
                 if (suf != null) 85 else 70
             }
-            name to level
+            label to level
         }
     }
 
@@ -687,9 +704,9 @@ fun DeficientTabContent(result: NailAnalysisResult) {
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             result.deficientNutrients.forEach { nutrient ->
-                val isSevere = nutrient.severity.lowercase() == "severe"
-                val tintColor = if (isSevere) NutriCoral else NutriAmber
-                val severityLabel = if (isSevere) "심각 결핍" else "경미 결핍"
+                val sev = NutritionTaxonomy.parseSeverity(nutrient.severity)
+                val tintColor = if (sev == SeverityLevel.SEVERE) NutriCoral else NutriAmber
+                val severityLabel = NutritionTaxonomy.severityLabelKo(nutrient.severity)
 
                 Card(
                     shape = RoundedCornerShape(16.dp),

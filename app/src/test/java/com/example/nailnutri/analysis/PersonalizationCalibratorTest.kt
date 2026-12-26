@@ -53,4 +53,15 @@ class PersonalizationCalibratorTest {
         assertEquals(12, PersonalizationCalibrator.positiveFeedbackCount)
         assertEquals(0.10f, PersonalizationCalibrator.thresholdOffset, 1e-6f)
     }
+
+    @Test
+    fun testSafetyProtectedMelanoma_immuneToFeedbackThresholds() {
+        repeat(10) {
+            PersonalizationCalibrator.recordFeedback(isAccurate = false)
+            PersonalizationCalibrator.recordConditionFeedback("acral_melanoma", PersonalizationCalibrator.FeedbackReason.FALSE_POSITIVE)
+        }
+        assertEquals(0.10f, PersonalizationCalibrator.thresholdOffset, 1e-6f)
+        assertEquals(0.0f, PersonalizationCalibrator.effectiveOffsetFor("acral_melanoma"), 1e-6f)
+        assertEquals(0.0f, PersonalizationCalibrator.effectiveOffsetFor("Acral_Lentiginous_Melanoma"), 1e-6f)
+    }
 }

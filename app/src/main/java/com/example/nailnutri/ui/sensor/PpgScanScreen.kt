@@ -190,53 +190,113 @@ fun PpgScanScreen(
                                     .build()
                                     
                                 var cachedBytes: ByteArray? = null
+                                var measureStartTimestampMs: Long? = null
+                                var missedFrames = 0
+                                val targetDurationMs = 30_000L
+
                                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                                    val mediaImage = imageProxy.image
-                                    if (mediaImage != null) {
-                                        val buffer = mediaImage.planes[0].buffer
-                                        val remaining = buffer.remaining()
-                                        var localBytes = cachedBytes
-                                        if (localBytes == null || localBytes.size != remaining) {
-                                            localBytes = ByteArray(remaining)
-                                            cachedBytes = localBytes
-                                        }
-                                        buffer.get(localBytes, 0, remaining)
-                                        
-                                        var rSum = 0.0; var gSum = 0.0; var bSum = 0.0
-                                        val step = (localBytes.size / 200).coerceAtLeast(4)
-                                        var count = 0
-                                        
-                                        for (i in 0 until localBytes.size - 4 step step) {
-                                            val r = localBytes[i].toInt() and 0xFF
-                                            val g = localBytes[i+1].toInt() and 0xFF
-                                            val b = localBytes[i+2].toInt() and 0xFF
-                                            rSum += r; gSum += g; bSum += b
-                                            count++
-                                        }
-                                        
-                                        val avgR = if (count > 0) rSum / count else 0.0
-                                        val avgG = if (count > 0) gSum / count else 0.0
-                                        val avgB = if (count > 0) bSum / count else 0.0
-                                        
-                                        val fingerPresent = avgR > 200 && avgG < 65 && avgB < 65
-                                        
-                                        scope.launch(Dispatchers.Main) {
-                                            isFingerDetected = fingerPresent
-                                            
-                                            if (fingerPresent && isMeasuring) {
-                                                val signal = avgR - (avgG * 1.5)
+                                    try {
+                                        val plane = imageProxy.planes.firstOrNull()
+                                        if (plane != null) {
+                                            val buffer = plane.buffer
+                                            buffer.rewind()
+                                            val remaining = buffer.remaining()
+                                            var localBytes = cachedBytes
+                                            if (localBytes == null || localBytes.size != remaining) {
+                                                localBytes = ByteArray(remaining)
+                                                cachedBytes = localBytes
+                                            }
+                                            buffer.get(localBytes, 0, remaining)
+
+                                            val width = imageProxy.width
+                                            val height = imageProxy.height
+                                            val rowStride = plane.rowStride
+                                            val pixelStride = plane.pixelStride.coerceAtLeast(4)
+
+                                            // Sample center ROI (25%..75%) honoring rowStride & pixelStride
+                                            // (fixes historical unaligned byte-step reading G/B/A as R/G/B)
+                                            val xStart = (width * 0.25).toInt()
+                                            val xEnd = (width * 0.75).toInt()
+                                            val yStart = (height * 0.25).toInt()
+                                            val yEnd = (height * 0.75).toInt()
+                                            val xStep = ((xEnd - xStart) / 16).coerceAtLeast(1)
+                                            val yStep = ((yEnd - yStart) / 16).coerceAtLeast(1)
+
+                                            var rSum = 0.0; var gSum = 0.0; var bSum = 0.0
+                                            var count = 0
+                                            var y = yStart
+                                            while (y < yEnd) {
+                                                var x = xStart
+                                                while (x < xEnd) {
+                                                    val offset = y * rowStride + x * pixelStride
+                                                    if (offset + 2 < remaining) {
+                                                        rSum += localBytes[offset].toInt() and 0xFF
+                                                        gSum += localBytes[offset + 1].toInt() and 0xFF
+                                                        bSum += localBytes[offset + 2].toInt() and 0xFF
+                                                        count++
+                                                    }
+                                                    x += xStep
+                                                }
+                                                y += yStep
+                                            }
+
+                                            val avgR = if (count > 0) rSum / count else 0.0
+                                            val avgG = if (count > 0) gSum / count else 0.0
+                                            val avgB = if (count > 0) bSum / count else 0.0
+
+                                            // Ratio-based finger detection adapts across torch intensity and skin tones
+                                            val rgRatio = avgR / (avgG + 1.0)
+                                            val rbRatio = avgR / (avgB + 1.0)
+                                            val fingerPresent = (avgR > 120 && rgRatio > 1.7 && rbRatio > 1.8 && avgG < 140) ||
+                                                (avgR > 200 && avgG < 65 && avgB < 65)
+
+                                            // Hardware monotonic sensor timestamp in ms (avoids Main-thread scheduling jitter)
+                                            val captureTimestampMs = imageProxy.imageInfo.timestamp / 1_000_000L
+
+                                            scope.launch(Dispatchers.Main) {
+                                                isFingerDetected = fingerPresent
+
+                                                if (!isMeasuring) {
+                                                    measureStartTimestampMs = null
+                                                    missedFrames = 0
+                                                    return@launch
+                                                }
+
+                                                if (!fingerPresent) {
+                                                    missedFrames++
+                                                    // Reset measurement if contact is lost for >~0.5s to prevent discontinuous RR gaps
+                                                    if (missedFrames >= 15) {
+                                                        measureStartTimestampMs = null
+                                                        missedFrames = 0
+                                                        progress = 0f
+                                                        redBuffer.clear()
+                                                        timestampBuffer.clear()
+                                                        waveformPoints.clear()
+                                                    }
+                                                    return@launch
+                                                }
+
+                                                missedFrames = 0
+                                                val startTs = measureStartTimestampMs ?: captureTimestampMs.also {
+                                                    measureStartTimestampMs = it
+                                                }
+                                                // Normalized chromaticity reduces auto-exposure drift while keeping pulsatile signal
+                                                val sumRgb = avgR + avgG + avgB + 1e-5
+                                                val signal = (avgR / sumRgb) * 255.0 - (avgG / sumRgb) * 180.0
                                                 redBuffer.add(signal)
-                                                timestampBuffer.add(System.currentTimeMillis())
-                                                
+                                                timestampBuffer.add(captureTimestampMs)
+
                                                 waveformPoints.add(signal.toFloat())
                                                 if (waveformPoints.size > 100) {
                                                     waveformPoints.removeAt(0)
                                                 }
-                                                
-                                                progress += 1.0f / (30.0f * 10.0f)
-                                                if (progress >= 1f) {
+
+                                                val elapsed = (captureTimestampMs - startTs).coerceAtLeast(0L)
+                                                progress = (elapsed.toFloat() / targetDurationMs).coerceIn(0f, 1f)
+                                                if (elapsed >= targetDurationMs) {
                                                     isMeasuring = false
-                                                    
+                                                    measureStartTimestampMs = null
+
                                                     val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
                                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                                         vibrator?.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
@@ -244,17 +304,20 @@ fun PpgScanScreen(
                                                         @Suppress("DEPRECATION")
                                                         vibrator?.vibrate(120)
                                                     }
-                                                    
+
+                                                    val samplesCopy = redBuffer.toDoubleArray()
+                                                    val tsCopy = timestampBuffer.toLongArray()
                                                     scope.launch {
-                                                        val res = PPGAnalyzer.analyzePPG(redBuffer.toDoubleArray(), timestampBuffer.toLongArray(), "ppg_heart_pulse.png")
+                                                        val res = PPGAnalyzer.analyzePPG(samplesCopy, tsCopy, "ppg_heart_pulse.png")
                                                         repository.saveResult(res)
                                                         onAnalysisComplete(res.id)
                                                     }
                                                 }
                                             }
                                         }
+                                    } finally {
+                                        imageProxy.close()
                                     }
-                                    imageProxy.close()
                                 }
                                 
                                 val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA

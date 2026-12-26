@@ -1,82 +1,114 @@
 package com.example.nailnutri.analysis
 
-import com.example.nailnutri.util.DateUtils
-
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
-import kotlin.math.abs
 import com.example.nailnutri.data.NailAnalysisResult
 import com.example.nailnutri.data.NutrientDetail
 import com.example.nailnutri.data.SufficientNutrientDetail
+import com.example.nailnutri.data.SymptomRegion
+import com.example.nailnutri.util.DateUtils
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 
 object NailClassifier {
 
-    private fun getMultiCrops(original: Bitmap): List<Bitmap> {
-        val width = original.width
-        val height = original.height
-
-        // Defensive safe dimensions
-        val cx = (width * 0.1).toInt().coerceAtLeast(0)
-        val cy = (height * 0.1).toInt().coerceAtLeast(0)
-        val cWidth = (width * 0.8).toInt().coerceAtLeast(1).coerceAtMost(width - cx)
-        val cHeight = (height * 0.8).toInt().coerceAtLeast(1).coerceAtMost(height - cy)
-
-        // 1. Center Crop (core nail body — 80% of frame)
-        val centerCrop = Bitmap.createBitmap(original, cx, cy, cWidth, cHeight)
-
-        // 2. Top Crop (nail tip distal area — upper 50%)
-        val tHeight = (height * 0.50).toInt().coerceAtLeast(1).coerceAtMost(height - cy)
-        val topCrop = Bitmap.createBitmap(original, cx, cy, cWidth, tHeight)
-
-        // 3. Bottom Crop (proximal/lunula area — lower 50%)
-        val bHeight = (height * 0.50).toInt().coerceAtLeast(1)
-        val bY = (height * 0.50).toInt().coerceAtMost((height - bHeight).coerceAtLeast(0))
-        val bottomCrop = Bitmap.createBitmap(original, cx, bY, cWidth, bHeight)
-
-        // 4. Wide Center Crop (less zoom, more context)
-        val wcx = (width * 0.05).toInt().coerceAtLeast(0)
-        val wcy = (height * 0.05).toInt().coerceAtLeast(0)
-        val wcWidth = (width * 0.9).toInt().coerceAtLeast(1).coerceAtMost(width - wcx)
-        val wcHeight = (height * 0.9).toInt().coerceAtLeast(1).coerceAtMost(height - wcy)
-        val wideCrop = Bitmap.createBitmap(original, wcx, wcy, wcWidth, wcHeight)
-
-        return listOf(centerCrop, topCrop, bottomCrop, wideCrop)
+    private fun createHorizontalFlip(original: Bitmap): Bitmap? {
+        return try {
+            val matrix = android.graphics.Matrix().apply { postScale(-1f, 1f) }
+            Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
-    private fun localizeSymptoms(finalLabel: String, bitmap: Bitmap): List<com.example.nailnutri.data.SymptomRegion> {
-        val regions = mutableListOf<com.example.nailnutri.data.SymptomRegion>()
+    /**
+     * Label-preserving Test-Time Augmentation (TTA) crops:
+     * preserves proximal (lunula/cuticle) vs distal (nail tip) anatomy — no destructive half-crops
+     * or vertical flips. Uses primary + horizontal flip + slight inner inset zoom.
+     */
+    private fun getMultiCrops(original: Bitmap, isAlreadyCropped: Boolean): List<Bitmap> {
+        val width = original.width
+        val height = original.height
+        if (width <= 16 || height <= 16) return listOf(original)
+
+        val primary = if (isAlreadyCropped) {
+            original
+        } else {
+            val cx = (width * 0.08).toInt().coerceAtLeast(0)
+            val cy = (height * 0.08).toInt().coerceAtLeast(0)
+            val cWidth = (width * 0.84).toInt().coerceAtLeast(1).coerceAtMost(width - cx)
+            val cHeight = (height * 0.84).toInt().coerceAtLeast(1).coerceAtMost(height - cy)
+            Bitmap.createBitmap(original, cx, cy, cWidth, cHeight)
+        }
+
+        val flipped = createHorizontalFlip(primary)
+        val insetX = (primary.width * 0.08).toInt()
+        val insetY = (primary.height * 0.08).toInt()
+        val insetW = (primary.width - insetX * 2).coerceAtLeast(1)
+        val insetH = (primary.height - insetY * 2).coerceAtLeast(1)
+        val innerCrop = Bitmap.createBitmap(primary, insetX, insetY, insetW, insetH)
+
+        return buildList {
+            add(primary)
+            if (flipped != null) add(flipped)
+            add(innerCrop)
+        }
+    }
+
+    // Exact private reflection signature preserved for AdversarialInvariantTest
+    private fun localizeSymptoms(finalLabel: String, bitmap: Bitmap): List<SymptomRegion> {
+        return localizeSymptomsInternal(finalLabel, bitmap, isAlreadyCropped = false)
+    }
+
+    private fun localizeSymptomsInternal(
+        finalLabel: String,
+        bitmap: Bitmap,
+        isAlreadyCropped: Boolean
+    ): List<SymptomRegion> {
+        val regions = mutableListOf<SymptomRegion>()
         val width = bitmap.width
         val height = bitmap.height
         if (width <= 0 || height <= 0) return regions
 
-        // 1. Center crop matching Android camera crop (60% width, 1.33 aspect ratio)
-        val cropW = (width * 0.6).toInt().coerceAtLeast(1)
-        val cropH = (cropW * 1.33).toInt().coerceAtLeast(1)
-        val cropX = (width - cropW) / 2
-        val cropY = (height - cropH) / 2
-        val safeX = cropX.coerceIn(0, (width - cropW).coerceAtLeast(0))
-        val safeY = cropY.coerceIn(0, (height - cropH).coerceAtLeast(0))
+        val safeX: Int
+        val safeY: Int
+        val cropW_safe: Int
+        val cropH_safe: Int
 
-        val cropW_safe = minOf(cropW, width - safeX)
-        val cropH_safe = minOf(cropH, height - safeY)
+        if (isAlreadyCropped) {
+            safeX = 0
+            safeY = 0
+            cropW_safe = width
+            cropH_safe = height
+        } else {
+            val cropW = (width * 0.6).toInt().coerceIn(1, width)
+            val cropH = (cropW * 1.33).toInt().coerceIn(1, height)
+            val cropX = (width - cropW) / 2
+            val cropY = (height - cropH) / 2
+            safeX = cropX.coerceIn(0, (width - cropW).coerceAtLeast(0))
+            safeY = cropY.coerceIn(0, (height - cropH).coerceAtLeast(0))
+            cropW_safe = minOf(cropW, width - safeX)
+            cropH_safe = minOf(cropH, height - safeY)
+        }
 
-        // 2. Downsample to 150x200 to speed up scanning
-        val croppedTemp = Bitmap.createBitmap(bitmap, safeX, safeY, cropW_safe, cropH_safe)
+        val croppedTemp = if (safeX == 0 && safeY == 0 && cropW_safe == width && cropH_safe == height) {
+            bitmap
+        } else {
+            Bitmap.createBitmap(bitmap, safeX, safeY, cropW_safe, cropH_safe)
+        }
         val scaled = Bitmap.createScaledBitmap(croppedTemp, 150, 200, true)
-        if (croppedTemp != bitmap && croppedTemp != scaled) {
+        if (croppedTemp !== bitmap && croppedTemp !== scaled) {
             croppedTemp.recycle()
         }
 
-        // Calculate illumination parameters
         var vSum = 0.0
-        var pixelCount = 0
-        val allV = DoubleArray(150 * 200)
-        val scaledPixels = IntArray(150 * 200)
+        val pixelCount = 150 * 200
+        val allV = DoubleArray(pixelCount)
+        val scaledPixels = IntArray(pixelCount)
         scaled.getPixels(scaledPixels, 0, 150, 0, 0, 150, 200)
-        
+
         for (y in 0 until 200) {
             for (x in 0 until 150) {
                 val pixel = scaledPixels[y * 150 + x]
@@ -86,7 +118,6 @@ object NailClassifier {
                 val maxVal = maxOf(r, maxOf(g, b)) / 255.0
                 allV[y * 150 + x] = maxVal
                 vSum += maxVal
-                pixelCount++
             }
         }
         val avgV = if (pixelCount > 0) vSum / pixelCount else 0.5
@@ -102,13 +133,13 @@ object NailClassifier {
                         val r = Color.red(pixel)
                         val g = Color.green(pixel)
                         val b = Color.blue(pixel)
-                        
+
                         val maxColor = maxOf(r, maxOf(g, b))
                         val minColor = minOf(r, minOf(g, b))
                         val delta = (maxColor - minColor).toFloat()
                         val s = if (maxColor > 0) delta / maxColor else 0f
                         val v = maxColor / 255.0
-                        
+
                         if (s < 0.15f && v > whiteVThreshold && v > avgV * 1.15) {
                             if (x < minX) minX = x
                             if (x > maxX) maxX = x
@@ -118,27 +149,28 @@ object NailClassifier {
                         }
                     }
                 }
-                
+
                 if (foundCount >= 3) {
-                    val relXMin = (safeX + (minX / 150f) * cropW_safe) / width
-                    val relXMax = (safeX + (maxX / 150f) * cropW_safe) / width
-                    val relYMin = (safeY + (minY / 200f) * cropH_safe) / height
-                    val relYMax = (safeY + (maxY / 200f) * cropH_safe) / height
-                    
-                    // Tight bounding box (no margin) to highlight only the exact spot
-                    regions.add(com.example.nailnutri.data.SymptomRegion(
-                        "white_spots_region_1",
-                        relXMin.coerceAtLeast(0.1f),
-                        relYMin.coerceAtLeast(0.1f),
-                        relXMax.coerceAtMost(0.9f),
-                        relYMax.coerceAtMost(0.9f)
-                    ))
+                    val relXMin = ((safeX + (minX / 150f) * cropW_safe) / width).coerceIn(0.05f, 0.90f)
+                    val relXMax = maxOf(relXMin + 0.04f, ((safeX + (maxX / 150f) * cropW_safe) / width).coerceIn(0.09f, 0.95f))
+                    val relYMin = ((safeY + (minY / 200f) * cropH_safe) / height).coerceIn(0.05f, 0.90f)
+                    val relYMax = maxOf(relYMin + 0.04f, ((safeY + (maxY / 200f) * cropH_safe) / height).coerceIn(0.09f, 0.95f))
+
+                    regions.add(
+                        SymptomRegion(
+                            "white_spots_region_1",
+                            relXMin,
+                            relYMin,
+                            relXMax,
+                            relYMax
+                        )
+                    )
                 } else {
-                    regions.add(com.example.nailnutri.data.SymptomRegion("white_spots_region_2", 0.40f, 0.40f, 0.60f, 0.60f))
+                    regions.add(SymptomRegion("white_spots_region_2", 0.40f, 0.40f, 0.60f, 0.60f))
                 }
             }
-            
-            "vertical_ridges" -> {
+
+            "vertical_ridges", "nail_pitting" -> {
                 val colGradients = DoubleArray(150)
                 for (x in 20 until 129) {
                     var gradSum = 0.0
@@ -149,10 +181,8 @@ object NailClassifier {
                     }
                     colGradients[x] = gradSum
                 }
-                
+
                 val bestCol = (20 until 129).maxByOrNull { colGradients[it] } ?: 75
-                
-                // Dynamically scan columns exceeding 1.22x the mean vertical variance
                 val meanGrad = colGradients.average()
                 val thresholdGrad = meanGrad * 1.22
                 var scanMinX = 150
@@ -167,27 +197,33 @@ object NailClassifier {
                     scanMinX = (bestCol - 6).coerceAtLeast(15)
                     scanMaxX = (bestCol + 6).coerceAtMost(135)
                 }
-                
-                val relXMin = (safeX + (scanMinX / 150f) * cropW_safe) / width
-                val relXMax = (safeX + (scanMaxX / 150f) * cropW_safe) / width
-                
-                regions.add(com.example.nailnutri.data.SymptomRegion(
-                    "vertical_ridges_region",
-                    relXMin,
-                    0.28f,
-                    relXMax,
-                    0.72f
-                ))
+
+                val relXMin = ((safeX + (scanMinX / 150f) * cropW_safe) / width).coerceIn(0.05f, 0.90f)
+                val relXMax = maxOf(relXMin + 0.05f, ((safeX + (scanMaxX / 150f) * cropW_safe) / width).coerceIn(0.10f, 0.95f))
+
+                regions.add(
+                    SymptomRegion(
+                        if (finalLabel.equals("nail_pitting", ignoreCase = true)) "nail_pitting_region" else "vertical_ridges_region",
+                        relXMin,
+                        0.28f,
+                        relXMax,
+                        0.72f
+                    )
+                )
             }
-            
-            "spoon_nails" -> {
-                regions.add(com.example.nailnutri.data.SymptomRegion("spoon_nails_region_1", 0.3f, 0.35f, 0.7f, 0.65f))
+
+            "spoon_nails", "clubbing", "onychogryphosis" -> {
+                regions.add(SymptomRegion("spoon_nails_region_1", 0.3f, 0.35f, 0.7f, 0.65f))
             }
-            
+
+            "pale_nail_bed", "cyanosis" -> {
+                regions.add(SymptomRegion("${finalLabel.lowercase(Locale.ROOT)}_region", 0.25f, 0.25f, 0.75f, 0.75f))
+            }
+
             "brittle" -> {
-                regions.add(com.example.nailnutri.data.SymptomRegion("brittle_region", 0.25f, 0.15f, 0.75f, 0.40f))
+                regions.add(SymptomRegion("brittle_region", 0.25f, 0.15f, 0.75f, 0.40f))
             }
-            
+
             "beaus_lines" -> {
                 val rowGrads = DoubleArray(200)
                 val rowV = DoubleArray(200)
@@ -204,7 +240,6 @@ object NailClassifier {
                     rowGrads[y] = gradSum
                 }
 
-                // Identify candidate groove row bestY with local minimum in rowV or high vertical row gradients
                 var bestY = 100
                 var maxScore = -1.0
                 for (y in 35 until 165) {
@@ -229,7 +264,7 @@ object NailClassifier {
                 val relYMax = maxOf(relYMin + 0.04f, ((safeY + (maxY / 200f) * cropH_safe) / height).coerceIn(0.15f, 0.90f))
 
                 regions.add(
-                    com.example.nailnutri.data.SymptomRegion(
+                    SymptomRegion(
                         "beaus_lines_region",
                         relXMin,
                         relYMin,
@@ -240,7 +275,6 @@ object NailClassifier {
             }
 
             "lunula_abnormality" -> {
-                // Proximal crescent base of the nail plate near the cuticle (lower proximal area)
                 val minX = 35
                 val maxX = 115
                 val minY = 145
@@ -252,7 +286,7 @@ object NailClassifier {
                 val relYMax = maxOf(relYMin + 0.05f, ((safeY + (maxY / 200f) * cropH_safe) / height).coerceIn(0.55f, 0.95f))
 
                 regions.add(
-                    com.example.nailnutri.data.SymptomRegion(
+                    SymptomRegion(
                         "lunula_abnormality_region",
                         relXMin,
                         relYMin,
@@ -271,11 +305,11 @@ object NailClassifier {
                         val r = Color.red(pixel)
                         val g = Color.green(pixel)
                         val b = Color.blue(pixel)
-                        
+
                         val maxColor = maxOf(r, maxOf(g, b))
                         val minColor = minOf(r, minOf(g, b))
                         val delta = (maxColor - minColor).toFloat()
-                        
+
                         var h = 0f
                         if (delta > 0) {
                             h = if (maxColor == r) {
@@ -288,7 +322,7 @@ object NailClassifier {
                             h *= 60f
                             if (h < 0) h += 360f
                         }
-                        
+
                         if (delta > 15 && h in 18.0f..68.0f && maxColor > 60) {
                             if (x < minX) minX = x
                             if (x > maxX) maxX = x
@@ -298,31 +332,33 @@ object NailClassifier {
                         }
                     }
                 }
-                
+
                 if (foundCount >= 5) {
                     val relXMin = (safeX + (minX / 150f) * cropW_safe) / width
                     val relXMax = (safeX + (maxX / 150f) * cropW_safe) / width
                     val relYMin = (safeY + (minY / 200f) * cropH_safe) / height
                     val relYMax = (safeY + (maxY / 200f) * cropH_safe) / height
-                    
+
                     val finalXMin = relXMin.coerceIn(0.05f, 0.85f)
                     val finalXMax = maxOf(finalXMin + 0.05f, relXMax.coerceIn(0.10f, 0.95f))
                     val finalYMin = relYMin.coerceIn(0.05f, 0.85f)
                     val finalYMax = maxOf(finalYMin + 0.05f, relYMax.coerceIn(0.10f, 0.95f))
 
-                    regions.add(com.example.nailnutri.data.SymptomRegion(
-                        "onychomycosis_region_1",
-                        finalXMin,
-                        finalYMin,
-                        finalXMax,
-                        finalYMax
-                    ))
+                    regions.add(
+                        SymptomRegion(
+                            "onychomycosis_region_1",
+                            finalXMin,
+                            finalYMin,
+                            finalXMax,
+                            finalYMax
+                        )
+                    )
                 } else {
-                    regions.add(com.example.nailnutri.data.SymptomRegion("onychomycosis_region_2", 0.25f, 0.2f, 0.75f, 0.4f))
+                    regions.add(SymptomRegion("onychomycosis_region_2", 0.25f, 0.2f, 0.75f, 0.4f))
                 }
             }
-            
-            "melanonychia" -> {
+
+            "melanonychia", "acral_melanoma" -> {
                 val colSums = DoubleArray(150)
                 for (x in 20 until 130) {
                     var sum = 0.0
@@ -331,102 +367,284 @@ object NailClassifier {
                     }
                     colSums[x] = sum
                 }
-                
+
                 val minCol = (20 until 130).minByOrNull { colSums[it] } ?: 75
-                // Narrow stripe highlighting (only 4px width to tightly align with the dark stripe)
-                val minX = (minCol - 4).coerceAtLeast(15)
-                val maxX = (minCol + 4).coerceAtMost(135)
-                
+                val halfW = if (finalLabel.equals("acral_melanoma", ignoreCase = true)) 10 else 4
+                val minX = (minCol - halfW).coerceAtLeast(15)
+                val maxX = (minCol + halfW).coerceAtMost(135)
+
                 val relXMin = (safeX + (minX / 150f) * cropW_safe) / width
                 val relXMax = (safeX + (maxX / 150f) * cropW_safe) / width
 
                 val finalXMin = relXMin.coerceIn(0.05f, 0.90f)
                 val finalXMax = maxOf(finalXMin + 0.03f, relXMax.coerceIn(0.08f, 0.95f))
-                
-                regions.add(com.example.nailnutri.data.SymptomRegion(
-                    "melanonychia_region",
-                    finalXMin,
-                    0.18f,
-                    finalXMax,
-                    0.82f
-                ))
+
+                regions.add(
+                    SymptomRegion(
+                        if (finalLabel.equals("acral_melanoma", ignoreCase = true)) "acral_melanoma_region" else "melanonychia_region",
+                        finalXMin,
+                        0.18f,
+                        finalXMax,
+                        0.82f
+                    )
+                )
             }
         }
-        
-        scaled.recycle()
+
+        if (scaled !== bitmap) scaled.recycle()
         return regions
     }
 
+    /**
+     * Soft-voting aggregator across multi-crop probability vectors.
+     * Sums full class probabilities (not just Top-1) weighted by crop importance.
+     */
+    internal fun aggregateCropProbabilities(
+        cropPredictions: List<List<Pair<String, Float>>>,
+        cropWeights: FloatArray = floatArrayOf(2.0f, 1.5f, 1.0f)
+    ): Triple<String, Float, Float> {
+        val weightedScores = mutableMapOf<String, Double>()
+        var totalWeight = 0.0
+
+        cropPredictions.forEachIndexed { idx, preds ->
+            if (preds.isEmpty()) return@forEachIndexed
+            val w = cropWeights.getOrElse(idx) { 1.0f }.toDouble()
+            for ((label, prob) in preds) {
+                if (!prob.isFinite()) continue
+                weightedScores[label] = (weightedScores[label] ?: 0.0) + prob * w
+            }
+            totalWeight += w
+        }
+
+        if (weightedScores.isEmpty() || totalWeight <= 0.0) {
+            return Triple("unknown", 0f, 0f)
+        }
+
+        val sorted = weightedScores.entries.sortedByDescending { it.value }
+        val topEntry = sorted[0]
+        val runnerUpValue = sorted.getOrNull(1)?.value ?: 0.0
+        val normalizedConf = (topEntry.value / totalWeight).toFloat().coerceIn(0f, 1f)
+        val margin = ((topEntry.value - runnerUpValue) / totalWeight).toFloat().coerceIn(0f, 1f)
+        return Triple(topEntry.key, normalizedConf, margin)
+    }
+
+    internal fun aggregateDistribution(
+        cropPredictions: List<List<Pair<String, Float>>>,
+        cropWeights: FloatArray = floatArrayOf(2.0f, 1.5f, 1.0f)
+    ): List<Pair<String, Float>> {
+        val weightedScores = mutableMapOf<String, Double>()
+        var totalWeight = 0.0
+        cropPredictions.forEachIndexed { idx, preds ->
+            if (preds.isEmpty()) return@forEachIndexed
+            val w = cropWeights.getOrElse(idx) { 1.0f }.toDouble()
+            for ((label, prob) in preds) {
+                if (!prob.isFinite()) continue
+                weightedScores[label] = (weightedScores[label] ?: 0.0) + prob * w
+            }
+            totalWeight += w
+        }
+        if (weightedScores.isEmpty() || totalWeight <= 0.0) return emptyList()
+        return weightedScores.entries
+            .map { (label, score) -> label to (score / totalWeight).toFloat().coerceIn(0f, 1f) }
+            .sortedByDescending { it.second }
+    }
+
+    internal fun averageProbabilityForCondition(
+        cropPredictions: List<List<Pair<String, Float>>>,
+        conditionKey: String,
+        cropWeights: FloatArray = floatArrayOf(2.0f, 1.5f, 1.0f)
+    ): Float {
+        var score = 0.0
+        var totalWeight = 0.0
+        cropPredictions.forEachIndexed { idx, preds ->
+            if (preds.isEmpty()) return@forEachIndexed
+            val w = cropWeights.getOrElse(idx) { 1.0f }.toDouble()
+            for ((label, prob) in preds) {
+                if (prob.isFinite() && TFLiteClassifier.mapToConditionOrNull(label) == conditionKey) {
+                    score += prob * w
+                }
+            }
+            totalWeight += w
+        }
+        return if (totalWeight > 0.0) (score / totalWeight).toFloat().coerceIn(0f, 1f) else 0f
+    }
+
+    /**
+     * Runs calibrated TTA inference for hybrid VLM/LLM fusion (Gemini / Gemma).
+     */
+    fun predictProbabilities(
+        bitmap: Bitmap,
+        context: Context?,
+        isAlreadyCropped: Boolean = false
+    ): List<Pair<String, Float>> {
+        if (context == null) return emptyList()
+        return try {
+            if (!TFLiteClassifier.load(context)) return emptyList()
+            val crops = getMultiCrops(bitmap, isAlreadyCropped)
+            try {
+                val allPreds = crops.map { crop -> TFLiteClassifier.classify(crop) }
+                aggregateDistribution(allPreds)
+            } finally {
+                crops.forEach { if (it !== bitmap) it.recycle() }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    // Secondary melanoma safety alert threshold (keep 0.20f safety-first floor unless explicitly changed).
+    // On strict_zero_overlap_test (model_v3, n=232): 0.20f -> ALM Recall 97.87% / Healthy FP 14.71%;
+    // 0.30f (calibration recommendation) -> ALM Recall 97.87% / Healthy FP 8.82%.
+    internal const val MELANOMA_SAFETY_ALERT_THRESHOLD = 0.20f
+
+    internal fun resolveConditionThreshold(
+        condition: String,
+        margin: Float,
+        calibratedThreshold: Float?,
+        personalizationOffset: Float
+    ): Float {
+        if (condition == "acral_melanoma") {
+            // Safety-first: never let user feedback or calibration raise melanoma threshold above alert floor
+            val cal = calibratedThreshold ?: MELANOMA_SAFETY_ALERT_THRESHOLD
+            return minOf(MELANOMA_SAFETY_ALERT_THRESHOLD, cal).coerceIn(0.12f, MELANOMA_SAFETY_ALERT_THRESHOLD)
+        }
+        val dynamicThreshold = if (margin < 0.08f) 0.48f else 0.38f
+        val baseThreshold = calibratedThreshold?.coerceIn(0.32f, 0.78f) ?: when (condition) {
+            "healthy" -> maxOf(dynamicThreshold, 0.58f)
+            else -> dynamicThreshold
+        }
+        return (baseThreshold + personalizationOffset).coerceIn(0.18f, 0.80f)
+    }
+
     fun classify(bitmap: Bitmap, imagePath: String, context: Context? = null): NailAnalysisResult {
+        return classify(bitmap, imagePath, context, isAlreadyCropped = false)
+    }
+
+    fun classify(
+        bitmap: Bitmap,
+        imagePath: String,
+        context: Context?,
+        isAlreadyCropped: Boolean
+    ): NailAnalysisResult {
+        val features = if (isAlreadyCropped) {
+            NailFeatureExtractor.extractCropped(bitmap)
+        } else {
+            NailFeatureExtractor.extract(bitmap)
+        }
+
         if (context != null) {
             try {
                 if (TFLiteClassifier.load(context)) {
-                    val crops = getMultiCrops(bitmap)
+                    val roiResult = if (!isAlreadyCropped) {
+                        NailRoiDetector.detectAndCrop(context, bitmap)
+                    } else {
+                        NailRoiDetector.RoiResult(bitmap, null, 1f, usedFallback = true)
+                    }
+                    val ttaSource = roiResult.bitmap
+                    val roiIsCropped = isAlreadyCropped || !roiResult.usedFallback
+                    val crops = getMultiCrops(ttaSource, roiIsCropped)
                     try {
-                        // Weighted voting: center crop = 2.0x, wide crop = 1.5x, distal/proximal crops = 1.0x
-                        val cropWeights = floatArrayOf(2.0f, 1.0f, 1.0f, 1.5f)
-                        val weightedLabelScores = mutableMapOf<String, Double>()
-                        var totalWeight = 0.0
+                        val allPreds = crops.map { crop -> TFLiteClassifier.classify(crop) }
+                        val avgDist = aggregateDistribution(allPreds)
+                        val (finalLabel, normalizedConfidence, margin) = aggregateCropProbabilities(allPreds)
+                        val rawCondition = TFLiteClassifier.mapToConditionOrNull(finalLabel)
+                        val entropy = TFLiteClassifier.computeNormalizedEntropy(avgDist.map { it.second })
+                        val oodThreshold = TFLiteClassifier.getOodMaxProbThreshold()
 
-                        crops.forEachIndexed { idx, crop ->
-                            val w = cropWeights.getOrElse(idx) { 1.0f }.toDouble()
-                            val preds = TFLiteClassifier.classify(crop)
-                            if (preds.isNotEmpty()) {
-                                val (label, confidence) = preds.first()
-                                weightedLabelScores[label] =
-                                    (weightedLabelScores[label] ?: 0.0) + confidence * w
-                                totalWeight += w
+                        // Safety-first secondary check: never miss suspicious melanoma probability >= threshold
+                        val melanomaProb = averageProbabilityForCondition(allPreds, "acral_melanoma")
+                        val condition = if (melanomaProb >= MELANOMA_SAFETY_ALERT_THRESHOLD) "acral_melanoma" else rawCondition
+                        val effectiveConfidence = if (condition == "acral_melanoma" && rawCondition != "acral_melanoma") {
+                            melanomaProb
+                        } else {
+                            normalizedConfidence
+                        }
+
+                        if (condition != null) {
+                            val calibratedTh = TFLiteClassifier.getRecommendedThresholdForCondition(condition)
+                            val effectiveThreshold = resolveConditionThreshold(
+                                condition = condition,
+                                margin = margin,
+                                calibratedThreshold = calibratedTh,
+                                personalizationOffset = PersonalizationCalibrator.effectiveOffsetFor(condition)
+                            )
+
+                            // OOD / high-uncertainty rejection (never silently force a disease on polished/non-nail photos)
+                            val isOodUncertain = condition != "acral_melanoma" &&
+                                effectiveConfidence < oodThreshold &&
+                                entropy > 0.85f
+
+                            if (isOodUncertain) {
+                                return NailAnalysisResult(
+                                    id = UUID.randomUUID().toString(),
+                                    date = DateUtils.nowFormatted(),
+                                    imagePath = imagePath,
+                                    symptoms = listOf("판독 불확실 / 재촬영 권장 (손톱 미확인 또는 매니큐어/조명 영향)"),
+                                    deficientNutrients = emptyList(),
+                                    sufficientNutrients = emptyList(),
+                                    overallAdvice = "AI 모델의 판독 신뢰도가 낮습니다(최고 확률 ${(effectiveConfidence * 100).toInt()}%). 매니큐어 제거 후 자연광에서 손톱이 프레임 중앙에 선명히 오도록 다시 촬영해 주세요.",
+                                    confidence = effectiveConfidence
+                                )
+                            }
+
+                            // Soft CV safety cross-check: keep calibrated TFLite verdict unless CV detects a strong anomaly
+                            val strongMelanonychia = features.hasMelanonychia && features.melanonychiaBandScore > 0.30f
+                            val strongYellowing = features.fungalColorScore > 0.12f
+                            val strongBeaus = features.hasBeausLines && features.beausLinesScore > 0.22f
+                            val hasStrongCvAnomaly = strongMelanonychia || strongYellowing || strongBeaus
+
+                            if (effectiveConfidence >= effectiveThreshold) {
+                                val dateStr = DateUtils.nowFormatted()
+                                val mockId = UUID.randomUUID().toString()
+                                val rawRegions = localizeSymptomsInternal(condition, ttaSource, roiIsCropped)
+                                val symptomRegions = if (!roiResult.usedFallback && roiResult.box != null) {
+                                    val bx = roiResult.box
+                                    val bw = bx.x1 - bx.x0
+                                    val bh = bx.y1 - bx.y0
+                                    rawRegions.map { r ->
+                                        r.copy(
+                                            xMin = (bx.x0 + r.xMin * bw).coerceIn(0f, 1f),
+                                            yMin = (bx.y0 + r.yMin * bh).coerceIn(0f, 1f),
+                                            xMax = (bx.x0 + r.xMax * bw).coerceIn(0f, 1f),
+                                            yMax = (bx.y0 + r.yMax * bh).coerceIn(0f, 1f)
+                                        )
+                                    }
+                                } else {
+                                    rawRegions
+                                }
+                                val baseResult = buildSingleConditionResult(
+                                    condition = condition,
+                                    imagePath = imagePath,
+                                    dateStr = dateStr,
+                                    mockId = mockId,
+                                    symptomRegions = symptomRegions,
+                                    confidence = effectiveConfidence
+                                )
+                                return if (condition == "healthy" && hasStrongCvAnomaly) {
+                                    val flags = buildList {
+                                        if (strongMelanonychia) add("세로 어두운 선조")
+                                        if (strongYellowing) add("황갈색 변색")
+                                        if (strongBeaus) add("가로 홈")
+                                    }.joinToString(", ")
+                                    baseResult.copy(
+                                        symptoms = baseResult.symptoms + "보조 CV 점검 권고 ($flags 가능성)",
+                                        overallAdvice = "AI 비전 모델은 정상 손톱 가능성이 높다고 판단했으나, 보조 색상/질감 분석에서 $flags 신호가 감지되었습니다. 조명이나 그림자 영향일 수 있으므로 자연광에서 재촬영하고, 실제 변색·선이 보이면 피부과 확인을 권장합니다.\n\n${baseResult.overallAdvice}"
+                                    )
+                                } else {
+                                    baseResult
+                                }
                             }
                         }
-
-                        val bestLabelEntry = weightedLabelScores.maxByOrNull { it.value }
-                        val finalLabel = bestLabelEntry?.key ?: "healthy"
-                        val normalizedConfidence = if (totalWeight > 0)
-                            ((bestLabelEntry?.value ?: 0.0) / totalWeight).toFloat()
-                        else 0f
-
-                        // Adaptive threshold: raise if the top-2 labels are very close (ambiguous)
-                        val sortedScores = weightedLabelScores.values.sortedDescending()
-                        val topScore = sortedScores.getOrElse(0) { 0.0 }
-                        val runnerUp = sortedScores.getOrElse(1) { 0.0 }
-                        val margin = topScore - runnerUp
-                        // High ambiguity (margin < 0.08 of normalized): raise threshold to 0.45
-                        val dynamicThreshold = if (margin < 0.08 * totalWeight) 0.45f else 0.38f
-
-                        val condition = TFLiteClassifier.mapToCondition(finalLabel)
-                        // B2: Require higher confidence (>= 0.55) before returning "healthy" to avoid false reassurance
-                        // D1: Apply personalized threshold offset from on-device feedback calibration
-                        val baseThreshold = if (condition == "healthy") {
-                            maxOf(dynamicThreshold, 0.55f)
-                        } else {
-                            dynamicThreshold
-                        }
-                        val effectiveThreshold = (baseThreshold + PersonalizationCalibrator.thresholdOffset)
-                            .coerceIn(0.30f, 0.75f)
-
-                        if (normalizedConfidence > effectiveThreshold) {
-                            val dateStr = DateUtils.nowFormatted()
-                            val mockId = UUID.randomUUID().toString()
-                            val symptomRegions = localizeSymptoms(condition, bitmap).ifEmpty { localizeSymptoms(finalLabel, bitmap) }
-                            return buildSingleConditionResult(
-                                condition = condition,
-                                imagePath = imagePath,
-                                dateStr = dateStr,
-                                mockId = mockId,
-                                symptomRegions = symptomRegions,
-                                confidence = normalizedConfidence
-                            )
-                        }
                     } finally {
-                        crops.forEach { if (it != bitmap) it.recycle() }
+                        crops.forEach { if (it !== bitmap && it !== ttaSource) it.recycle() }
+                        if (ttaSource !== bitmap) ttaSource.recycle()
                     }
                 }
             } catch (t: Throwable) {
                 t.printStackTrace()
             }
         }
-        val features = NailFeatureExtractor.extract(bitmap)
-        return buildResultFromFeatures(features, imagePath, bitmap)
+        return buildResultFromFeatures(features, imagePath, bitmap, isAlreadyCropped)
     }
 
     fun buildResultForCondition(condition: String, imagePath: String): NailAnalysisResult {
@@ -435,39 +653,48 @@ object NailClassifier {
         return buildSingleConditionResult(condition, imagePath, dateStr, mockId, emptyList())
     }
 
-    private fun buildResultFromFeatures(features: NailFeatures, imagePath: String, bitmap: Bitmap): NailAnalysisResult {
+    private fun buildResultFromFeatures(
+        features: NailFeatures,
+        imagePath: String,
+        bitmap: Bitmap,
+        isAlreadyCropped: Boolean = false
+    ): NailAnalysisResult {
         val dateStr = DateUtils.nowFormatted()
         val mockId = UUID.randomUUID().toString()
 
-        val regions = mutableListOf<com.example.nailnutri.data.SymptomRegion>()
+        val regions = mutableListOf<SymptomRegion>()
         val activeConditions = mutableListOf<String>()
         if (features.hasWhiteSpots) {
             activeConditions.add("white_spots")
-            regions.addAll(localizeSymptoms("white_spots", bitmap))
+            regions.addAll(localizeSymptomsInternal("white_spots", bitmap, isAlreadyCropped))
         }
         if (features.isUnevenTexture) {
             activeConditions.add("vertical_ridges")
-            regions.addAll(localizeSymptoms("vertical_ridges", bitmap))
+            regions.addAll(localizeSymptomsInternal("vertical_ridges", bitmap, isAlreadyCropped))
         }
-        if (features.isDarkEdges || features.isPale || features.isLowRedness) {
+        if (features.isDarkEdges) {
             activeConditions.add("spoon_nails")
-            regions.addAll(localizeSymptoms("spoon_nails", bitmap))
+            regions.addAll(localizeSymptomsInternal("spoon_nails", bitmap, isAlreadyCropped))
+        }
+        if ((features.isPale || features.isLowRedness) && !features.isDarkEdges) {
+            activeConditions.add("pale_nail_bed")
+            regions.addAll(localizeSymptomsInternal("pale_nail_bed", bitmap, isAlreadyCropped))
         }
         if (features.hasBeausLines) {
             activeConditions.add("beaus_lines")
-            regions.addAll(localizeSymptoms("beaus_lines", bitmap))
+            regions.addAll(localizeSymptomsInternal("beaus_lines", bitmap, isAlreadyCropped))
         }
         if (features.hasLunulaAbnormality) {
             activeConditions.add("lunula_abnormality")
-            regions.addAll(localizeSymptoms("lunula_abnormality", bitmap))
+            regions.addAll(localizeSymptomsInternal("lunula_abnormality", bitmap, isAlreadyCropped))
         }
         if (features.hasOnychomycosis) {
             activeConditions.add("onychomycosis")
-            regions.addAll(localizeSymptoms("onychomycosis", bitmap))
+            regions.addAll(localizeSymptomsInternal("onychomycosis", bitmap, isAlreadyCropped))
         }
         if (features.hasMelanonychia) {
             activeConditions.add("melanonychia")
-            regions.addAll(localizeSymptoms("melanonychia", bitmap))
+            regions.addAll(localizeSymptomsInternal("melanonychia", bitmap, isAlreadyCropped))
         }
         if (activeConditions.isEmpty()) activeConditions.add("healthy")
 
@@ -504,6 +731,9 @@ object NailClassifier {
         val overallAdvice: String
     )
 
+    internal fun getConditionProfile(condition: String): ConditionProfile? =
+        conditionRegistry[condition.lowercase(Locale.ROOT)]
+
     private val conditionRegistry: Map<String, ConditionProfile> = mapOf(
         "healthy" to ConditionProfile(
             symptoms = listOf("특이사항 없음 (건강함)"),
@@ -526,7 +756,7 @@ object NailClassifier {
                 SufficientNutrientDetail("비오틴", "손톱이 깨지거나 찢어지지 않아 기본 비오틴 공급은 원활합니다.", "손톱 구조 강화"),
                 SufficientNutrientDetail("철분", "네일 베드가 혈색이 좋아 심한 철분 부족은 아닙니다.", "혈액 생성")
             ),
-            overallAdvice = "아연 결핍 증상인 흰 반점이 눈에 띕니다. 아연이 풍부한 견과류 and 육류 섭취를 늘리고, 필요시 단기간 칼슘/아연 보충제 섭취를 고려해 볼 수 있습니다."
+            overallAdvice = "아연 결핍 증상인 흰 반점이 눈에 띕니다. 아연이 풍부한 견과류와 육류 섭취를 늘리고, 필요시 단기간 칼슘/아연 보충제 섭취를 고려해 볼 수 있습니다."
         ),
         "vertical_ridges" to ConditionProfile(
             symptoms = listOf("세로줄 현상 (Vertical Ridges)"),
@@ -591,6 +821,25 @@ object NailClassifier {
                 )
             ),
             overallAdvice = "손톱을 가로지르는 깊은 수평 홈(Beau's Lines)은 과거 몇 주~몇 달 전 고열, 급성 질환, 중증 스트레스나 극심한 영양 결핍으로 인해 손톱 성장이 일시 멈췄던 흔적입니다. 현재 체력과 면역력이 회복 중이더라도 아연과 고품질 단백질을 적극 보충하고, 충분한 휴식과 수면을 통해 손톱 뿌리(기질)의 정상적인 세포 분열을 지원해주세요."
+        ),
+        "muehrckes_lines" to ConditionProfile(
+            symptoms = listOf("뮤어케 선 / 짝지은 흰 가로줄 (Muehrcke's Lines)"),
+            deficientNutrients = listOf(
+                NutrientDetail(
+                    "단백질 (Protein)",
+                    "Moderate",
+                    "네일베드의 짝지은 백색 가로줄(Muehrcke's lines)은 혈청 알부민 저하 등과 연관될 수 있어 양질의 단백질 균형 점검이 도움이 됩니다.",
+                    listOf("달걀", "생선", "닭가슴살", "두부", "콩류")
+                )
+            ),
+            sufficientNutrients = listOf(
+                SufficientNutrientDetail(
+                    "아연 (Zinc)",
+                    "손톱 판 자체의 함몰·균열과 구별되는 네일베드 혈색 패턴입니다.",
+                    "상피 및 손톱 기질 유지"
+                )
+            ),
+            overallAdvice = "여러 손가락에 나란한 흰색 가로줄이 지속되면 단순 영양 부족 외에 간·신장 기능이나 저알부민혈증과 연관될 수 있습니다. 단백질 균형 식사를 유지하시고 지속 시 내과 전문의 진료를 권장합니다."
         ),
         "lunula_abnormality" to ConditionProfile(
             symptoms = listOf("반월(손톱 반달) 결손 및 순환 저하 (Lunula Abnormality)"),
@@ -666,16 +915,78 @@ object NailClassifier {
                 )
             ),
             overallAdvice = "세로 흑색선조(Melanonychia)는 손톱 뿌리의 멜라닌 세포 활성화나 비타민 B12 결핍성 색소 침착, 혹은 만성 외상으로 인해 발생할 수 있습니다. 비타민 B12와 항산화 식단을 보충해 주시고, 만약 선의 너비가 3mm 이상으로 넓어지거나 색상이 불균일해지고 손톱 주변 피부까지 번지는 경우(허친슨 징후)에는 즉시 피부과 전문의의 정밀 진단(더모스코피)을 받으셔야 합니다."
+        ),
+        // Safety-first clinical profiles for Kaggle TFLite classes
+        "acral_melanoma" to ConditionProfile(
+            symptoms = listOf("말단 흑자성 흑색종 의심 병변 (Acral Lentiginous Melanoma)"),
+            deficientNutrients = emptyList(),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "⚠️ 주의: AI 비전 모델이 비정상적인 어두운 색소 병변 패턴을 감지했습니다. 이는 영양 결핍이 아닌 피부과 전문의의 즉각적인 정밀 진찰(더모스코피 등)이 필요한 소견일 수 있습니다. 조기 진료가 매우 중요하며, 이 앱의 결과로 자가 진단하거나 영양제 복용으로 대체하지 마세요."
+        ),
+        "pale_nail_bed" to ConditionProfile(
+            symptoms = listOf("창백한 네일베드 / 낮은 혈색 (Pale Nail Bed)"),
+            deficientNutrients = listOf(
+                NutrientDetail("철분 (Iron)", "Moderate", "네일베드가 창백하거나 붉은 혈색이 낮은 경우 철결핍성 빈혈이나 말초 혈류 저하 가능성이 있습니다.", listOf("붉은 고기", "시금치", "렌틸콩", "조개류")),
+                NutrientDetail("비타민 B12 & 엽산", "Moderate", "적혈구 생성에 필요한 비타민 B12·엽산 부족도 창백함과 동반될 수 있습니다.", listOf("달걀", "연어", "조개류", "브로콜리"))
+            ),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "손톱 밑 혈색이 평소보다 창백하게 측정되었습니다. 조명 영향일 수 있으므로 자연광에서 재촬영하고, 어지럼증·피로감이 지속되면 혈액검사를 통해 헤모글로빈 및 페리틴 수치를 확인하세요."
+        ),
+        "cyanosis" to ConditionProfile(
+            symptoms = listOf("청색 손가락 / 저혈색 의심 (Blue Finger / Cyanosis)"),
+            deficientNutrients = listOf(
+                NutrientDetail("철분 (Iron)", "Moderate", "말초 혈액순환 또는 산소 포화도 저하와 함께 철결핍성 빈혈 여부를 점검할 필요가 있습니다.", listOf("붉은 고기", "시금치", "조개류"))
+            ),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "손톱/손가락이 푸르거나 낮은 혈색으로 분류되었습니다. 추운 환경이나 조명 색온도 영향일 수 있으나, 호흡곤란·가슴 답답함·지속적 청색증이 있다면 즉시 의료기관을 방문하세요."
+        ),
+        "clubbing" to ConditionProfile(
+            symptoms = listOf("곤봉지 의심 패턴 (Digital Clubbing)"),
+            deficientNutrients = emptyList(),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "AI 모델이 손톱 굴곡이 두드러진 패턴(곤봉지 의심)을 감지했습니다. 곤봉지는 단순 영양 결핍보다 심폐 질환 등 기저 질환과 연관될 수 있으므로 지속 관찰 시 내과 전문의 상담을 권장합니다."
+        ),
+        "onychogryphosis" to ConditionProfile(
+            symptoms = listOf("조갑구만증 / 손톱 과비후 의심 (Onychogryphosis)"),
+            deficientNutrients = listOf(
+                NutrientDetail("아연 (Zinc)", "Moderate", "상피·각질 재생과 피부 면역 장벽 유지를 위해 아연 및 단백질 균형을 점검하세요.", listOf("굴", "소고기", "호박씨", "달걀"))
+            ),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "손톱이 두꺼워지고 휘어지는 패턴이 감지되었습니다. 만성 외상, 말초혈관 질환 또는 진균 감염과 감별이 필요하므로 피부과 전문의 진료를 권장합니다."
+        ),
+        "nail_pitting" to ConditionProfile(
+            symptoms = listOf("손톱 미세 함몰 / 패임 의심 (Nail Pitting)"),
+            deficientNutrients = listOf(
+                NutrientDetail("아연 (Zinc)", "Moderate", "손톱 기질의 각화 이상으로 미세 패임이 나타날 수 있으며 아연·비오틴 균형이 중요합니다.", listOf("굴", "소고기", "아몬드", "계란 노른자"))
+            ),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "손톱 표면에 미세한 함몰(피팅) 패턴이 감지되었습니다. 건선, 습진, 원형탈모 등 피부과적 상태와 연관될 수 있으므로 증상이 반복되면 피부과 상담을 권장합니다."
+        ),
+        "onycholysis" to ConditionProfile(
+            symptoms = listOf("조갑박리증 의심 (Onycholysis)"),
+            deficientNutrients = listOf(
+                NutrientDetail("비오틴 (Biotin)", "Moderate", "손톱 판과 네일베드의 결합 약화 시 비오틴 및 단백질 균형 관리가 도움이 될 수 있습니다.", listOf("계란 노른자", "아몬드", "고구마", "연어")),
+                NutrientDetail("철분 (Iron)", "Moderate", "철결핍이나 갑상선 이상과 동반되어 손톱 끝 들뜸이 나타날 수 있습니다.", listOf("붉은 고기", "시금치", "조개류", "렌틸콩"))
+            ),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "손톱 끝이 피부(네일베드)에서 들뜨는 조갑박리증 의심 패턴이 감지되었습니다. 물리적 외상, 습기·세제 자극, 진균 감염, 건선, 갑상선 기능 이상이 원인일 수 있으므로 습기를 피하고 지속 시 피부과 진료를 권장합니다."
+        ),
+        "terrys_nail" to ConditionProfile(
+            symptoms = listOf("테리 손톱 의심 / 근위부 창백 (Terry's Nail)"),
+            deficientNutrients = listOf(
+                NutrientDetail("철분 (Iron)", "Moderate", "전반적 창백함 및 혈색 저하와 관련해 철분·비타민 B12 상태 점검을 고려할 수 있습니다.", listOf("붉은 고기", "시금치", "조개류", "달걀")),
+                NutrientDetail("단백질 (Protein)", "Moderate", "만성 소모 상태 및 단백질 대사 균형과 연관될 수 있습니다.", listOf("닭가슴살", "생선", "두부", "달걀"))
+            ),
+            sufficientNutrients = emptyList(),
+            overallAdvice = "손톱 대부분이 하얗고 끝부분만 좁게 붉은 테리 손톱 의심 패턴이 감지되었습니다. 조명·노화로도 유사하게 보일 수 있으나 간·신장·심장 기능 및 빈혈과 연관될 수 있으므로 여러 손가락에서 지속되면 내과 상담을 권장합니다."
         )
     )
 
     private val defaultProfile = ConditionProfile(
-        symptoms = listOf("기타 상태 식별"),
-        deficientNutrients = listOf(
-            NutrientDetail("철분 (Iron)", "Moderate", "분석 결과 미세한 철분 부족 신호가 감지되었습니다.", listOf("붉은 고기", "시금치", "두부"))
-        ),
+        symptoms = listOf("기타 상태 식별 (재촬영 권장)"),
+        deficientNutrients = emptyList(),
         sufficientNutrients = emptyList(),
-        overallAdvice = "일반적인 균형 잡힌 다이어트 식단을 구성하시고, 비타민 C가 풍부한 과일 및 야채 섭취를 늘려보세요."
+        overallAdvice = "이미지에서 명확한 손톱 특징을 판별하지 못했습니다. 자연광 아래에서 손톱이 프레임 중앙에 선명히 오도록 다시 촬영해 주세요."
     )
 
     private fun buildSingleConditionResult(
@@ -683,7 +994,7 @@ object NailClassifier {
         imagePath: String,
         dateStr: String,
         mockId: String,
-        symptomRegions: List<com.example.nailnutri.data.SymptomRegion> = emptyList(),
+        symptomRegions: List<SymptomRegion> = emptyList(),
         confidence: Float? = null
     ): NailAnalysisResult {
         val profile = conditionRegistry[condition.lowercase(Locale.ROOT)] ?: defaultProfile

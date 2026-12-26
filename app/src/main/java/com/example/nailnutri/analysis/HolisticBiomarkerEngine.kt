@@ -1,38 +1,55 @@
 package com.example.nailnutri.analysis
 
+import com.example.nailnutri.data.NailAnalysisResult
+import com.example.nailnutri.data.NutrientId
+import com.example.nailnutri.data.NutritionTaxonomy
+import com.example.nailnutri.data.SessionReport
+import com.example.nailnutri.data.HealthPillar
+import com.example.nailnutri.data.PillarScore
+import com.example.nailnutri.data.CrossModalSyndrome
+import com.example.nailnutri.data.ChronoNutrientPlan
+import com.example.nailnutri.data.HolisticHealthReport
 import com.example.nailnutri.util.DateUtils
-
-import com.example.nailnutri.data.*
+import java.text.SimpleDateFormat
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
  * Unified Multi-Biomarker Holistic Health Engine
  *
- * Synthesizes diagnostic signals across 6 biometric modalities (Nail vision, Conjunctiva,
- * PPG pulse, LFA kit, Sleep audio, and Voice fatigue) into 5 physiological health pillars,
- * detects cross-modal clinical syndromes, and generates circadian chrono-nutrition schedules.
+ * Uses canonical NutrientId matching, unified SeverityLevel penalties (fixing "High" -> Mild bug),
+ * per-scan nutrient deduplication, real elapsed-day decay, and modest recovery credits from
+ * explicitly healthy follow-up scans.
  */
 object HolisticBiomarkerEngine {
+
+    private val datePrefixFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
+    }
+
+    private fun parseDateMillis(dateStr: String): Long? {
+        return try {
+            val prefix = dateStr.take(10)
+            datePrefixFormat.get()?.parse(prefix)?.time
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     fun evaluate(session: SessionReport, results: List<NailAnalysisResult>): HolisticHealthReport {
         if (results.isEmpty()) {
             return buildDefaultOptimalReport(session.id)
         }
 
-        // 1. Compute 5-Pillar Vitality Scores
         val pillarScores = HealthPillar.entries.associateWith { pillar ->
             computePillarScore(pillar, results)
         }
 
-        // 2. Detect Cross-Modal Clinical Syndromes
-        val syndromes = detectSyndromes(pillarScores, results)
-
-        // 3. Generate Chrono-Nutrition Schedule
+        val syndromes = detectSyndromes(pillarScores)
         val chronoSchedule = generateChronoSchedule(results)
 
-        // 4. Calculate Composite Vitality Index (PVI)
         val avgPillarScore = pillarScores.values.map { it.score }.average().toInt()
         val syndromePenalty = (syndromes.size * 8).coerceAtMost(24)
         val vitalityIndex = (avgPillarScore - syndromePenalty).coerceIn(10, 100)
@@ -69,50 +86,86 @@ object HolisticBiomarkerEngine {
         )
     }
 
+    private fun isInvalidOrUnreliableScan(res: NailAnalysisResult): Boolean {
+        if (res.symptoms.isEmpty()) return false
+        return res.symptoms.all { s ->
+            s.contains("미감지") || s.contains("재측정 필요") || s.contains("조도 부적합") ||
+                s.contains("유효하지 않은 키트") || s.contains("판독 불확실")
+        }
+    }
+
     private fun computePillarScore(pillar: HealthPillar, results: List<NailAnalysisResult>): PillarScore {
-        var baseScore = 100
+        var baseScore = 100.0
         val symptomsFound = mutableListOf<String>()
         val nutrientsFound = mutableListOf<String>()
 
-        // B5: Time-weighted scoring (exponential decay lambda = 0.8 per distinct scan date, most recent date = 1.0)
-        // Grouping by date prefix (yyyy-MM-dd) ensures multiple modalities captured in the same session keep full 1.0 weight.
-        val sortedResults = results.sortedByDescending { it.date }
+        val validResults = results.filterNot { isInvalidOrUnreliableScan(it) }
+        if (validResults.isEmpty()) {
+            return PillarScore(pillar, 100, "최적", emptyList(), emptyList())
+        }
+
+        val sortedResults = validResults.sortedByDescending { it.date }
         val distinctDates = sortedResults.map { it.date.take(10) }.distinct()
+        val latestMs = parseDateMillis(sortedResults.first().date)
 
         for (res in sortedResults) {
-            val dayIndex = distinctDates.indexOf(res.date.take(10)).coerceAtLeast(0)
-            val decay = 0.8.pow(dayIndex.toDouble())
+            val resMs = parseDateMillis(res.date)
+            val decay = if (latestMs != null && resMs != null) {
+                val daysDiff = abs(latestMs - resMs) / (1000.0 * 60.0 * 60.0 * 24.0)
+                // True elapsed-day decay with 14-day half-life (avoids treating 1 day == 1 year)
+                0.5.pow(daysDiff / 14.0).coerceIn(0.15, 1.0)
+            } else {
+                val dayIndex = distinctDates.indexOf(res.date.take(10)).coerceAtLeast(0)
+                0.8.pow(dayIndex.toDouble())
+            }
+            // Confidence weighting: null preserves 1.0 for legacy/synthetic records
+            val confWeight = res.confidence?.let { (0.5 + 0.5 * it.coerceIn(0f, 1f)).toDouble() } ?: 1.0
+            val effectiveWeight = decay * confWeight
+
+            // Deduplicate nutrients per scan by canonical taxonomy key (prevents triple-penalizing Zinc)
+            val seenPenaltyKeys = mutableSetOf<String>()
             var matchedInResult = false
+            var resultDeduction = 0.0
 
             for (nutrient in res.deficientNutrients) {
-                // 3-tier severity penalty: severe=18, moderate=10, mild=5
-                val rawWeight = when {
-                    nutrient.severity.equals("severe", ignoreCase = true) -> 18
-                    nutrient.severity.equals("moderate", ignoreCase = true) -> 10
-                    else -> 5
-                }
-                val weightedPenalty = (rawWeight * decay).roundToInt()
-                val matched = isNutrientMatchingPillar(pillar, nutrient.name, nutrient.symptomExplanation)
-                if (matched) {
-                    baseScore -= weightedPenalty
+                val penalty = NutritionTaxonomy.parseSeverity(nutrient.severity).penalty
+                if (penalty <= 0) continue
+                val key = NutritionTaxonomy.primaryKey(nutrient.name)
+                if (!seenPenaltyKeys.add(key)) continue
+
+                if (isNutrientMatchingPillar(pillar, nutrient.name, nutrient.symptomExplanation)) {
+                    resultDeduction += penalty * effectiveWeight
                     nutrientsFound.add(nutrient.name)
                     matchedInResult = true
                 }
             }
 
-            // Check if any symptoms in this scan match the pillar
             val relevantSymptoms = res.symptoms.filter { isSymptomMatchingPillar(pillar, it) }
             if (relevantSymptoms.isNotEmpty()) {
                 symptomsFound.addAll(relevantSymptoms)
                 if (!matchedInResult) {
-                    // Symptom-only penalty: 8 (was 10) — lighter since no nutrient confirmation
-                    baseScore -= (8 * decay).roundToInt()
+                    resultDeduction += 8.0 * effectiveWeight
+                } else if (relevantSymptoms.size >= 2) {
+                    // Corroboration bonus deduction when multiple distinct symptoms confirm a nutrient flag
+                    resultDeduction += 14.0 * effectiveWeight
+                }
+            }
+
+            // Cap per-result deduction at 40 so a single noisy scan cannot collapse the entire pillar
+            baseScore -= resultDeduction.coerceAtMost(40.0)
+
+            // Modest recovery credit when a scan explicitly confirms sufficiency for this pillar
+            if (!matchedInResult && relevantSymptoms.isEmpty()) {
+                val confirmedSufficient = res.sufficientNutrients.any {
+                    isNutrientMatchingPillar(pillar, it.name, it.symptomExplanation)
+                }
+                if (confirmedSufficient) {
+                    baseScore += 4.0 * effectiveWeight
                 }
             }
         }
 
-        // Allow recovery: cap minimum at 15 (was 15) but cap deduction per result at -40 total
-        val finalScore = baseScore.coerceIn(15, 100)
+        val finalScore = baseScore.roundToInt().coerceIn(15, 100)
         val status = when {
             finalScore >= 80 -> "최적"
             finalScore >= 60 -> "주의"
@@ -129,82 +182,93 @@ object HolisticBiomarkerEngine {
     }
 
     private fun isNutrientMatchingPillar(pillar: HealthPillar, name: String, explanation: String): Boolean {
+        val ids = NutritionTaxonomy.canonicalNutrientIds(name)
         return when (pillar) {
             HealthPillar.HEMATOLOGIC -> {
-                name.contains("철분") || name.contains("비타민 C") ||
-                        explanation.contains("빈혈") || explanation.contains("헤모글로빈") ||
-                        explanation.contains("적혈구") || explanation.contains("산소")
+                NutrientId.IRON in ids || NutrientId.VITAMIN_C in ids || NutrientId.FOLATE in ids ||
+                    explanation.contains("빈혈") || explanation.contains("헤모글로빈") ||
+                    explanation.contains("적혈구") || explanation.contains("산소")
             }
             HealthPillar.AUTONOMIC -> {
-                name.contains("마그네슘") || name.contains("칼슘") ||
-                        explanation.contains("신경") || explanation.contains("스트레스") ||
-                        explanation.contains("심박") || explanation.contains("긴장")
+                NutrientId.MAGNESIUM in ids || NutrientId.CALCIUM in ids ||
+                    explanation.contains("신경") || explanation.contains("스트레스") ||
+                    explanation.contains("심박") || explanation.contains("긴장")
             }
             HealthPillar.KERATIN_TISSUE -> {
-                name.contains("아연") || name.contains("비오틴") || name.contains("단백질") ||
-                        explanation.contains("손톱") || explanation.contains("케라틴") ||
-                        explanation.contains("조갑") || explanation.contains("모발")
+                NutrientId.ZINC in ids || NutrientId.BIOTIN in ids || NutrientId.PROTEIN in ids ||
+                    explanation.contains("손톱") || explanation.contains("케라틴") ||
+                    explanation.contains("조갑") || explanation.contains("모발")
             }
             HealthPillar.RESPIRATORY_SLEEP -> {
-                name.contains("비타민 D") ||
-                        explanation.contains("수면") || explanation.contains("호흡") ||
-                        explanation.contains("기도") || explanation.contains("코골이")
+                NutrientId.VITAMIN_D in ids ||
+                    explanation.contains("수면") || explanation.contains("호흡") ||
+                    explanation.contains("기도") || explanation.contains("코골이")
             }
             HealthPillar.METABOLIC_IMMUNE -> {
-                name.contains("비타민 B") || name.contains("비타민 A") ||
-                        explanation.contains("면역") || explanation.contains("대사") ||
-                        explanation.contains("진균") || explanation.contains("구강") ||
-                        explanation.contains("염증") || explanation.contains("피로")
+                ids.any {
+                    it in setOf(
+                        NutrientId.VITAMIN_A,
+                        NutrientId.VITAMIN_B,
+                        NutrientId.VITAMIN_B1,
+                        NutrientId.VITAMIN_B2,
+                        NutrientId.VITAMIN_B6,
+                        NutrientId.VITAMIN_B12
+                    )
+                } ||
+                    explanation.contains("면역") || explanation.contains("대사") ||
+                    explanation.contains("진균") || explanation.contains("구강") ||
+                    explanation.contains("염증") || explanation.contains("피로")
             }
         }
     }
 
     private fun isSymptomMatchingPillar(pillar: HealthPillar, symptom: String): Boolean {
-        // Exclude purely normal/healthy statements
-        val isExplicitlyHealthy = symptom.contains("정상") || symptom.contains("건강") || symptom.contains("양호")
+        val isExplicitlyHealthy = symptom.contains("정상") || symptom.contains("건강") || symptom.contains("양호") ||
+            symptom.contains("재측정") || symptom.contains("미감지") || symptom.contains("판독 불확실")
         if (isExplicitlyHealthy && !symptom.contains("의심") && !symptom.contains("이상") && !symptom.contains("부족")) {
+            return false
+        }
+        // Do not map melanoma clinical referral alerts into nutritional keratin penalties
+        if (symptom.contains("흑색종") || symptom.lowercase().contains("melanoma")) {
             return false
         }
 
         return when (pillar) {
             HealthPillar.HEMATOLOGIC -> {
                 symptom.contains("빈혈") || symptom.contains("결막") || symptom.contains("창백") ||
-                        symptom.contains("어지러") || symptom.contains("혈색") ||
-                        symptom.contains("반월") || symptom.contains("저산소") ||
-                        symptom.contains("저혈색") || symptom.contains("혈구")
+                    symptom.contains("어지러") || symptom.contains("혈색") ||
+                    symptom.contains("반월") || symptom.contains("저산소") ||
+                    symptom.contains("저혈색") || symptom.contains("혈구")
             }
             HealthPillar.AUTONOMIC -> {
                 symptom.contains("긴장") || symptom.contains("스트레스") || symptom.contains("떨림") ||
-                        symptom.contains("빈맥") || symptom.contains("불안정") ||
-                        (symptom.contains("SDNN") && (symptom.contains("<") || symptom.contains("저하"))) ||
-                        (symptom.contains("BPM") && (symptom.contains(">") || symptom.contains("증가") || symptom.contains("이상")))
+                    symptom.contains("빈맥") || symptom.contains("불안정") ||
+                    (symptom.contains("SDNN") && (symptom.contains("<") || symptom.contains("저하"))) ||
+                    (symptom.contains("BPM") && (symptom.contains(">") || symptom.contains("증가") || symptom.contains("이상")))
             }
             HealthPillar.KERATIN_TISSUE -> {
                 symptom.contains("갈라") || symptom.contains("세로줄") ||
-                        symptom.contains("가로홈") || symptom.contains("Beau") || symptom.contains("스푼") ||
-                        symptom.contains("조갑") || symptom.contains("요철") || symptom.contains("깨짐") ||
-                        symptom.contains("부스러") || symptom.contains("백색") || symptom.contains("점상") ||
-                        symptom.contains("손톱") || symptom.contains("흰 반점") || symptom.contains("수평 홈")
+                    symptom.contains("가로홈") || symptom.contains("Beau") || symptom.contains("스푼") ||
+                    symptom.contains("조갑") || symptom.contains("요철") || symptom.contains("깨짐") ||
+                    symptom.contains("부스러") || symptom.contains("백색") || symptom.contains("점상") ||
+                    symptom.contains("손톱") || symptom.contains("흰 반점") || symptom.contains("수평 홈")
             }
             HealthPillar.RESPIRATORY_SLEEP -> {
                 symptom.contains("코골이") || symptom.contains("무호흡") ||
-                        (symptom.contains("호흡") && (symptom.contains("장애") || symptom.contains("불안") || symptom.contains("곤란"))) ||
-                        (symptom.contains("dB") && !symptom.contains("정상")) ||
-                        symptom.contains("수면") || symptom.contains("저호흡")
+                    (symptom.contains("호흡") && (symptom.contains("장애") || symptom.contains("불안") || symptom.contains("곤란"))) ||
+                    (symptom.contains("dB") && !symptom.contains("정상") && !symptom.contains("안정")) ||
+                    symptom.contains("수면") || symptom.contains("저호흡")
             }
             HealthPillar.METABOLIC_IMMUNE -> {
                 symptom.contains("피로") || symptom.contains("구강") || symptom.contains("무좀") ||
-                        symptom.contains("진균") || symptom.contains("염증") || symptom.contains("성대") ||
-                        symptom.contains("입안") || symptom.contains("혓바늘") || symptom.contains("설염") ||
-                        symptom.contains("면역") || symptom.contains("대사") || symptom.contains("황갈")
+                    symptom.contains("진균") || symptom.contains("염증") || symptom.contains("성대") ||
+                    symptom.contains("입안") || symptom.contains("혓바늘") || symptom.contains("설염") ||
+                    symptom.contains("면역") || symptom.contains("대사") || symptom.contains("황갈")
             }
         }
     }
 
-    private fun detectSyndromes(
-        pillars: Map<HealthPillar, PillarScore>,
-        results: List<NailAnalysisResult>
-    ): List<CrossModalSyndrome> {
+    private fun detectSyndromes(pillars: Map<HealthPillar, PillarScore>): List<CrossModalSyndrome> {
         val syndromes = mutableListOf<CrossModalSyndrome>()
         val hemScore = pillars[HealthPillar.HEMATOLOGIC]?.score ?: 100
         val autScore = pillars[HealthPillar.AUTONOMIC]?.score ?: 100
@@ -212,15 +276,12 @@ object HolisticBiomarkerEngine {
         val slpScore = pillars[HealthPillar.RESPIRATORY_SLEEP]?.score ?: 100
         val metScore = pillars[HealthPillar.METABOLIC_IMMUNE]?.score ?: 100
 
-        // 1. Hypoxic Fatigue & Anemia Overdrive (Hematologic + Autonomic)
         if (hemScore < 70 && autScore < 70) {
-            val evidence = mutableListOf<String>()
-            val hemEvidence = pillars[HealthPillar.HEMATOLOGIC]?.contributingSymptoms ?: emptyList()
-            val autEvidence = pillars[HealthPillar.AUTONOMIC]?.contributingSymptoms ?: emptyList()
-            if (hemEvidence.isNotEmpty()) evidence.add(hemEvidence.first()) else evidence.add("결막 창백 징후 / 철분 결핍 소견")
-            if (autEvidence.isNotEmpty()) evidence.add(autEvidence.first()) else evidence.add("PPG 심박변이도(SDNN) 저하")
-            evidence.add("만성 산소전달 저하로 인한 자율신경 보상성 과긴장")
-
+            val evidence = buildList {
+                add(pillars[HealthPillar.HEMATOLOGIC]?.contributingSymptoms?.firstOrNull() ?: "결막 창백 징후 / 철분 결핍 소견")
+                add(pillars[HealthPillar.AUTONOMIC]?.contributingSymptoms?.firstOrNull() ?: "PPG 심박변이도(SDNN) 저하")
+                add("만성 산소전달 저하로 인한 자율신경 보상성 과긴장")
+            }
             syndromes.add(
                 CrossModalSyndrome(
                     id = "SYN_HYPOXIC_AUTONOMIC",
@@ -233,15 +294,12 @@ object HolisticBiomarkerEngine {
             )
         }
 
-        // 2. Sleep Disordered Mineral Depletion (Autonomic + Respiratory/Sleep)
         if (autScore < 70 && slpScore < 70) {
-            val evidence = mutableListOf<String>()
-            val slpEvidence = pillars[HealthPillar.RESPIRATORY_SLEEP]?.contributingSymptoms ?: emptyList()
-            val autEvidence = pillars[HealthPillar.AUTONOMIC]?.contributingSymptoms ?: emptyList()
-            if (slpEvidence.isNotEmpty()) evidence.add(slpEvidence.first()) else evidence.add("수면 음향 저주파 코골이 에너지 감지")
-            if (autEvidence.isNotEmpty()) evidence.add(autEvidence.first()) else evidence.add("PPG 스트레스 지수 상승")
-            evidence.add("야간 저산소증으로 인한 체내 마그네슘·비타민 D 급속 소진")
-
+            val evidence = buildList {
+                add(pillars[HealthPillar.RESPIRATORY_SLEEP]?.contributingSymptoms?.firstOrNull() ?: "수면 음향 저주파 코골이 에너지 감지")
+                add(pillars[HealthPillar.AUTONOMIC]?.contributingSymptoms?.firstOrNull() ?: "PPG 스트레스 지수 상승")
+                add("야간 저산소증으로 인한 체내 마그네슘·비타민 D 급속 소진")
+            }
             syndromes.add(
                 CrossModalSyndrome(
                     id = "SYN_SLEEP_MINERAL_DEPLETION",
@@ -254,15 +312,12 @@ object HolisticBiomarkerEngine {
             )
         }
 
-        // 3. Keratin Barrier Immunodeficiency (Keratin Tissue + Metabolic/Immune)
         if (kerScore < 70 && metScore < 70) {
-            val evidence = mutableListOf<String>()
-            val kerEvidence = pillars[HealthPillar.KERATIN_TISSUE]?.contributingSymptoms ?: emptyList()
-            val metEvidence = pillars[HealthPillar.METABOLIC_IMMUNE]?.contributingSymptoms ?: emptyList()
-            if (kerEvidence.isNotEmpty()) evidence.add(kerEvidence.first()) else evidence.add("손톱 세로줄 / 표면 요철 / 깨짐")
-            if (metEvidence.isNotEmpty()) evidence.add(metEvidence.first()) else evidence.add("구강 점막 헐음 / 전신 피로")
-            evidence.add("조갑 기질 단백질 합성 저하 및 상피 세포 면역 장벽 약화")
-
+            val evidence = buildList {
+                add(pillars[HealthPillar.KERATIN_TISSUE]?.contributingSymptoms?.firstOrNull() ?: "손톱 세로줄 / 표면 요철 / 깨짐")
+                add(pillars[HealthPillar.METABOLIC_IMMUNE]?.contributingSymptoms?.firstOrNull() ?: "구강 점막 헐음 / 전신 피로")
+                add("조갑 기질 단백질 합성 저하 및 상피 세포 면역 장벽 약화")
+            }
             syndromes.add(
                 CrossModalSyndrome(
                     id = "SYN_KERATIN_IMMUNE_COLLAPSE",
@@ -275,24 +330,20 @@ object HolisticBiomarkerEngine {
             )
         }
 
-        // 4. Hematologic-Metabolic Depletion Cascade (Hematologic + Metabolic/Immune)
-        // When both iron-related and metabolic/immune pillars are compromised simultaneously
         if (hemScore < 70 && metScore < 65) {
-            val evidence = mutableListOf<String>()
-            val hemEvidence = pillars[HealthPillar.HEMATOLOGIC]?.contributingSymptoms ?: emptyList()
-            val metEvidence = pillars[HealthPillar.METABOLIC_IMMUNE]?.contributingSymptoms ?: emptyList()
-            if (hemEvidence.isNotEmpty()) evidence.add(hemEvidence.first()) else evidence.add("결막 창백 / 반월 소실 / 저혈색 손톱")
-            if (metEvidence.isNotEmpty()) evidence.add(metEvidence.first()) else evidence.add("진균 감염 소견 / 면역 피로 증상")
-            evidence.add("철분 결핍이 면역세포(대식세포, NK세포) 활성을 동시에 저하시키는 복합 소진")
-
+            val evidence = buildList {
+                add(pillars[HealthPillar.HEMATOLOGIC]?.contributingSymptoms?.firstOrNull() ?: "결막 창백 / 반월 소실 / 저혈색 손톱")
+                add(pillars[HealthPillar.METABOLIC_IMMUNE]?.contributingSymptoms?.firstOrNull() ?: "진균 감염 소견 / 면역 피로 증상")
+                add("철분 결핍이 면역세포(대식세포, NK세포) 활성을 동시에 저하시키는 복합 소진")
+            }
             syndromes.add(
                 CrossModalSyndrome(
                     id = "SYN_HEMATOLOGIC_METABOLIC_CASCADE",
                     title = "빈혈 연계 면역 소진 복합 증후군",
                     severity = "High",
-                    physiologicalMechanism = "철분 및 비타민 B12 복합 결핍이 적혈구 성숙을 저해하고 동시에 T세포·NK세포의 세포독성 활성도를 감소시켜 감염 취약성이 복합적으로 증가한 상태입니다.",
+                    physiologicalMechanism = "철분 및 비타민 B12 복합 결핍이 적혈구 성숙을 저해하고 동시에 T세포·NK세포 활성도를 감소시켜 감염 취약성이 복합적으로 증가한 상태입니다.",
                     biomarkerEvidence = evidence,
-                    clinicalActionPlan = "헴철(붉은 고기, 조개류)을 비타민 C와 함께 아침에 섭취하고, 비타민 B12(1000mcg)와 아연을 동시 보충하여 면역-조혈 복합 경로를 회복하세요."
+                    clinicalActionPlan = "헴철(붉은 고기, 조개류)을 비타민 C와 함께 아침에 섭취하고, 비타민 B12와 아연을 동시 보충하여 면역-조혈 복합 경로를 회복하세요."
                 )
             )
         }
@@ -302,23 +353,23 @@ object HolisticBiomarkerEngine {
 
     private fun generateChronoSchedule(results: List<NailAnalysisResult>): List<ChronoNutrientPlan> {
         val schedule = mutableListOf<ChronoNutrientPlan>()
-        val allDeficiencies = results.flatMap { it.deficientNutrients }.map { it.name }.distinct()
+        val allDeficiencyIds = results.flatMap { it.deficientNutrients }
+            .flatMap { NutritionTaxonomy.canonicalNutrientIds(it.name) }
+            .toSet()
 
-        // 1. Morning Empty Stomach (07:00 ~ 08:00)
-        if (allDeficiencies.any { it.contains("철분") || it.contains("비타민 C") }) {
+        if (NutrientId.IRON in allDeficiencyIds || NutrientId.VITAMIN_C in allDeficiencyIds) {
             schedule.add(
                 ChronoNutrientPlan(
                     timeSlot = "🌅 아침 공복 (07:00 ~ 08:00)",
                     nutrientName = "철분 + 비타민 C",
                     primaryFoods = listOf("소고기", "시금치", "방울토마토", "오렌지"),
-                    synergyTip = "비타민 C와 함께 섭취 시 십이지장 흡수율이 최대 300%까지 증가합니다.",
+                    synergyTip = "비타민 C와 함께 섭취 시 비헴철 흡수율이 크게 증가합니다.",
                     antagonismWarning = "⚠️ 커피, 녹차의 탄닌 및 칼슘/우유와 함께 먹으면 흡수가 차단되므로 2시간 이상 간격을 두세요."
                 )
             )
         }
 
-        // 2. Morning After Breakfast (08:30 ~ 09:00)
-        if (allDeficiencies.any { it.contains("비타민 B") }) {
+        if (allDeficiencyIds.any { it in setOf(NutrientId.VITAMIN_B, NutrientId.VITAMIN_B1, NutrientId.VITAMIN_B2, NutrientId.VITAMIN_B6, NutrientId.VITAMIN_B12) }) {
             schedule.add(
                 ChronoNutrientPlan(
                     timeSlot = "🌅 아침 식후 (08:30 ~ 09:00)",
@@ -330,8 +381,7 @@ object HolisticBiomarkerEngine {
             )
         }
 
-        // 3. Lunch After Meal (12:30 ~ 13:30)
-        if (allDeficiencies.any { it.contains("비타민 D") || it.contains("아연") || it.contains("비타민 A") }) {
+        if (allDeficiencyIds.any { it in setOf(NutrientId.VITAMIN_D, NutrientId.ZINC, NutrientId.VITAMIN_A) }) {
             schedule.add(
                 ChronoNutrientPlan(
                     timeSlot = "☀️ 점심 식후 (12:30 ~ 13:30)",
@@ -343,7 +393,7 @@ object HolisticBiomarkerEngine {
             )
         }
 
-        if (allDeficiencies.any { it.contains("비오틴") || it.contains("단백질") }) {
+        if (NutrientId.BIOTIN in allDeficiencyIds || NutrientId.PROTEIN in allDeficiencyIds) {
             schedule.add(
                 ChronoNutrientPlan(
                     timeSlot = "☀️ 점심 식후 (12:30 ~ 13:30)",
@@ -355,14 +405,13 @@ object HolisticBiomarkerEngine {
             )
         }
 
-        // 4. Bedtime 1 Hour Before Sleep (22:00 ~ 23:00)
-        if (allDeficiencies.any { it.contains("마그네슘") || it.contains("칼슘") }) {
+        if (NutrientId.MAGNESIUM in allDeficiencyIds || NutrientId.CALCIUM in allDeficiencyIds) {
             schedule.add(
                 ChronoNutrientPlan(
                     timeSlot = "🌙 취침 1시간 전 (22:00 ~ 23:00)",
                     nutrientName = "마그네슘 & L-테아닌",
                     primaryFoods = listOf("바나나", "아몬드", "따뜻한 캐모마일"),
-                    synergyTip = "GABA 수용체를 자극하여 중추신경을 이완시키고 수면 중 근육 경련과 코골이를 완화합니다.",
+                    synergyTip = "중추신경을 이완시키고 수면 중 근육 경련과 긴장 완화에 도움을 줍니다.",
                     antagonismWarning = "⚠️ 아침의 철분제와 완전히 분리되어 상호 흡수 저해가 발생하지 않습니다."
                 )
             )

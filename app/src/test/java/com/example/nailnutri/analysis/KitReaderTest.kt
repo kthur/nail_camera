@@ -92,4 +92,24 @@ class KitReaderTest {
             result.deficientNutrients.any { it.name.contains("비타민 D") }
         )
     }
+
+    @Test
+    fun testGuideCropAndSinglePixelSpeckleRejected() {
+        val full = createKitBitmap(width = 200, height = 100, cLineBrightness = 30, tLineBrightness = 30)
+        val cropped = KitReader.cropGuideRegion(full)
+        assertTrue(cropped.width in 1..full.width)
+        assertTrue(cropped.height in 1..full.height)
+        assertTrue(cropped.height < full.height)
+
+        // Single-pixel dark speckle in C zone must NOT pass as a valid control line
+        val speckle = Bitmap.createBitmap(200, 100, Bitmap.Config.ARGB_8888)
+        for (y in 0 until 100) {
+            for (x in 0 until 200) speckle.setPixel(x, y, Color.rgb(230, 230, 230))
+        }
+        for (y in 35..65) speckle.setPixel(80, y, Color.rgb(20, 20, 20))
+        val res = KitReader.readKit(speckle, "speckle.jpg")
+        assertTrue("1px speckle must be rejected as invalid kit",
+            res.symptoms.any { it.contains("C 미감지") || it.contains("유효하지 않은 키트") || it.contains("키트 미감지") }
+        )
+    }
 }

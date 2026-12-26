@@ -26,7 +26,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nailnutri.data.NailAnalysisResult
+import com.example.nailnutri.data.NutritionTaxonomy
 import com.example.nailnutri.data.SessionReport
+import com.example.nailnutri.data.SeverityLevel
 import com.example.nailnutri.theme.NutriAmber
 import com.example.nailnutri.theme.NutriCoral
 import com.example.nailnutri.theme.NutriGreen
@@ -469,22 +471,10 @@ fun TrendChartCard(
 }
 
 private fun getSeverityLevel(result: NailAnalysisResult, target: String): Int {
-    val matched = result.deficientNutrients.find { item ->
-        val name = item.name.replace(" ", "")
-        when (target) {
-            "철분" -> name.contains("철분") || name.contains("철")
-            "비타민D" -> name.contains("비타민D") || (name.contains("비타민") && name.contains("D"))
-            "비타민B군" -> name.contains("비타민B") || (name.contains("비타민") && name.contains("B"))
-            "마그네슘" -> name.contains("마그네슘")
-            "칼슘" -> name.contains("칼슘")
-            else -> false
-        }
-    }
-    return when (matched?.severity) {
-        "Severe" -> 2
-        "Moderate" -> 1
-        else -> 0
-    }
+    val matchingLevels = result.deficientNutrients
+        .filter { item -> NutritionTaxonomy.matchesNutrientText(item.name, target) }
+        .map { NutritionTaxonomy.severityToChartLevel(it.severity) }
+    return matchingLevels.maxOrNull() ?: 0
 }
 
 @Composable
@@ -549,9 +539,8 @@ fun HistoryItemCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     result.deficientNutrients.forEach { nutrient ->
-                        val badgeColor = when (nutrient.severity) {
-                            "Severe" -> NutriCoral
-                            "Moderate" -> NutriAmber
+                        val badgeColor = when (NutritionTaxonomy.parseSeverity(nutrient.severity)) {
+                            SeverityLevel.SEVERE -> NutriCoral
                             else -> NutriAmber
                         }
                         NutrientBadge(name = nutrient.name, color = badgeColor)

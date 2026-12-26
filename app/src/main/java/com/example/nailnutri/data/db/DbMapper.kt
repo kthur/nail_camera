@@ -20,7 +20,8 @@ object DbMapper {
             deficientNutrientsJson = json.encodeToString(domain.deficientNutrients),
             sufficientNutrientsJson = json.encodeToString(domain.sufficientNutrients),
             overallAdvice = domain.overallAdvice,
-            symptomRegionsJson = json.encodeToString(domain.symptomRegions)
+            symptomRegionsJson = json.encodeToString(domain.symptomRegions),
+            confidence = domain.confidence
         )
     }
 
@@ -33,7 +34,8 @@ object DbMapper {
             deficientNutrients = runCatching { json.decodeFromString<List<NutrientDetail>>(entity.deficientNutrientsJson) }.getOrDefault(emptyList()),
             sufficientNutrients = runCatching { json.decodeFromString<List<SufficientNutrientDetail>>(entity.sufficientNutrientsJson) }.getOrDefault(emptyList()),
             overallAdvice = entity.overallAdvice,
-            symptomRegions = runCatching { json.decodeFromString<List<SymptomRegion>>(entity.symptomRegionsJson) }.getOrDefault(emptyList())
+            symptomRegions = runCatching { json.decodeFromString<List<SymptomRegion>>(entity.symptomRegionsJson) }.getOrDefault(emptyList()),
+            confidence = entity.confidence
         )
     }
 

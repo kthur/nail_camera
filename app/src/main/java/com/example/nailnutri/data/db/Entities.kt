@@ -12,7 +12,8 @@ data class NailAnalysisResultEntity(
     val deficientNutrientsJson: String,   // Serialized List<NutrientDetail>
     val sufficientNutrientsJson: String,  // Serialized List<SufficientNutrientDetail>
     val overallAdvice: String,
-    val symptomRegionsJson: String        // Serialized List<SymptomRegion>
+    val symptomRegionsJson: String,       // Serialized List<SymptomRegion>
+    val confidence: Float? = null
 )
 
 @Entity(tableName = "session_reports")

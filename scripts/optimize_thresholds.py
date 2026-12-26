@@ -259,7 +259,12 @@ def evaluate_metrics(all_samples, thresholds):
     return metrics, counts
 
 def main():
-    val_dir = Path("d:/k/datasets/nikhilgurav21/nail-disease-detection-dataset/versions/1/data/validation")
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--val-dir", default=os.getenv("NAIL_VAL_DIR", str(Path.home() / ".cache" / "kagglehub" / "datasets" / "nikhilgurav21" / "nail-disease-detection-dataset" / "versions" / "1" / "data" / "validation")))
+    args = parser.parse_args()
+    val_dir = Path(args.val_dir)
+    print("[NOTE] Tune thresholds on validation only and always confirm generalization on a separate held-out test set.")
     classes = ["Healthy_Nail", "blue_finger", "pitting", "Onychogryphosis", "clubbing", "Acral_Lentiginous_Melanoma"]
     
     all_samples = []

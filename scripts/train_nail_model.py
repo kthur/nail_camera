@@ -4,10 +4,12 @@ Usage: python scripts/train_nail_model.py [--force] [--dataset <kaggle-slug>] [-
 """
 
 import os
-# Force kagglehub to use a short cache path to avoid Windows 260-character limit
-os.environ["KAGGLEHUB_CACHE"] = "d:/k"
+# Respect user-provided KAGGLEHUB_CACHE instead of hardcoding a local drive path
+if "KAGGLEHUB_CACHE" not in os.environ:
+    os.environ["KAGGLEHUB_CACHE"] = str(os.path.join(os.path.expanduser("~"), ".cache", "kagglehub"))
 
 import argparse
+import json
 import sys
 import shutil
 import time
@@ -17,8 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = PROJECT_ROOT / "app" / "src" / "main" / "assets" / "nail_classifier.tflite"
 DEFAULT_DATASET = "nikhilgurav21/nail-disease-detection-dataset"
 CACHE_DIR = PROJECT_ROOT / ".cache" / "nail_dataset"
-# Kaggle hub actual cache location (d:/k as set via KAGGLEHUB_CACHE env var)
-KAGGLE_DATA_DIR = Path("d:/k/datasets/nikhilgurav21/nail-disease-detection-dataset/versions/1")
+KAGGLE_DATA_DIR = Path(os.environ["KAGGLEHUB_CACHE"]) / "datasets" / "nikhilgurav21" / "nail-disease-detection-dataset" / "versions" / "1"
 
 
 def check_dependencies():
@@ -171,17 +172,14 @@ def build_model(num_classes: int, arch: str):
     
     inputs = tf.keras.Input(shape=(224, 224, 3))
     
-    # Data Augmentation layers prepended to the model
-    # (these are only active during training, acting as identity/noop during evaluation/inference)
-    x = layers.RandomFlip("horizontal_and_vertical")(inputs)
-    x = layers.RandomRotation(0.2)(x)
-    x = layers.RandomTranslation(0.1, 0.1)(x)
-    x = layers.RandomZoom(0.1)(x)
-    # Additional augmentation for nail imaging robustness:
-    # - Brightness variation to simulate different ambient lighting
-    # - Contrast variation for different camera exposures
-    x = layers.RandomBrightness(factor=0.15)(x)
-    x = layers.RandomContrast(factor=0.15)(x)
+    # Horizontal flip only (NO vertical flip -> preserves proximal lunula vs distal tip anatomy)
+    x = layers.RandomFlip("horizontal")(inputs)
+    x = layers.RandomRotation(0.08)(x)
+    x = layers.RandomTranslation(0.06, 0.06)(x)
+    x = layers.RandomZoom(0.08)(x)
+    # Brightness/contrast variation for ambient lighting robustness (avoid severe hue shifts)
+    x = layers.RandomBrightness(factor=0.12)(x)
+    x = layers.RandomContrast(factor=0.12)(x)
     
     # Base model selection & rescaling compatibility
     if arch == "mobilenet_v4":
@@ -401,7 +399,7 @@ def main():
         if not args.skip_download:
             data_dir = download_dataset(args.dataset)
         else:
-            # First try the actual kagglehub cache location (d:/k)
+            # Try configured KAGGLE_DATA_DIR (from env KAGGLE_DATA_DIR / KAGGLEHUB_CACHE) first
             if KAGGLE_DATA_DIR.exists():
                 data_dir = KAGGLE_DATA_DIR
                 print(f"Using existing Kaggle cache at {KAGGLE_DATA_DIR}")
@@ -411,17 +409,13 @@ def main():
                     raise FileNotFoundError(f"Cached data not found at {KAGGLE_DATA_DIR} or {CACHE_DIR}/data")
         train_ds, val_ds, class_names = prepare_dataset(data_dir)
     except Exception as e:
-        print(f"\n[WARNING] Failed to load Kaggle dataset: {e}")
-        print("Creating dummy fallback dataset to proceed with model compilation...")
-        import numpy as np
-        class_names = ["Healthy", "Onychomycosis", "Nail_Lichen_Planus", "Melanonychia"]
-        dummy_X = np.random.uniform(-1.0, 1.0, size=(16, 224, 224, 3)).astype(np.float32)
-        dummy_y = np.random.randint(0, 4, size=(16, 1))
-        dummy_y_cat = tf.keras.utils.to_categorical(dummy_y, num_classes=4)
-        
-        train_ds = tf.data.Dataset.from_tensor_slices((dummy_X, dummy_y_cat)).batch(8)
-        val_ds = tf.data.Dataset.from_tensor_slices((dummy_X, dummy_y_cat)).batch(8)
+        print(f"\n[ERROR] Failed to load Kaggle dataset: {e}", file=sys.stderr)
+        print("Refusing to train on dummy random noise tensors. Fix dataset path/credentials and retry.", file=sys.stderr)
+        sys.exit(1)
     num_classes = len(class_names)
+    if num_classes < 2:
+        print(f"\n[ERROR] Need >= 2 classes, found {num_classes}: {class_names}", file=sys.stderr)
+        sys.exit(1)
 
     if args.compare:
         architectures = ["mobilenet_v2", "efficientnet_b0"]

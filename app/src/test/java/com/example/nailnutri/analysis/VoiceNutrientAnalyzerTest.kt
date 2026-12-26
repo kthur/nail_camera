@@ -118,4 +118,10 @@ class VoiceNutrientAnalyzerTest {
         assertTrue("미감지 시 양호 메시지", result.sufficientNutrients.isNotEmpty())
         assertTrue("미감지 시 결핍 없음", result.deficientNutrients.isEmpty())
     }
+
+    @Test
+    fun testAttachedAndPastTenseNegation() {
+        val result = SymptomNutrientEngine.analyzeSymptomText("요즘 안피곤해요, 검은 줄은 사라짐, 피곤한 건 아니에요")
+        assertTrue("부정/회복 문장은 결핍으로 오탐되지 않아야 함: ${result.deficientNutrients}", result.deficientNutrients.isEmpty())
+    }
 }

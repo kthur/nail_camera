@@ -1,0 +1,49 @@
+{
+  "model": "nail_roi_v1.tflite",
+  "img_size": 192,
+  "alpha": 0.5,
+  "resize_mode": "LETTERBOX",
+  "norm_mode": "MINUS_ONE_TO_ONE",
+  "mask_threshold": 0.5,
+  "bbox_margin": 0.12,
+  "min_area_ratio": 0.03,
+  "max_area_ratio": 0.95,
+  "split_csv": "datasets\\all_nail_data_v2.csv",
+  "val_metrics": {
+    "samples": 223,
+    "mean_pixel_iou": 0.8587,
+    "median_pixel_iou": 0.9174,
+    "mean_dice": 0.9121,
+    "mean_bbox_iou": 0.8623,
+    "bbox_iou_ge_0_7": 0.9193,
+    "fallback_count": 1,
+    "fallback_rate": 0.0045
+  },
+  "test_metrics": {
+    "samples": 221,
+    "mean_pixel_iou": 0.8667,
+    "median_pixel_iou": 0.9175,
+    "mean_dice": 0.9198,
+    "mean_bbox_iou": 0.8711,
+    "bbox_iou_ge_0_7": 0.9231,
+    "fallback_count": 1,
+    "fallback_rate": 0.0045
+  },
+  "tflite_export": {
+    "tflite_bytes": 6329312,
+    "max_abs_diff": 0.1778,
+    "cpu_ms_per_image": 70.26,
+    "input_shape": [
+      1,
+      192,
+      192,
+      3
+    ],
+    "output_shape": [
+      1,
+      192,
+      192,
+      1
+    ]
+  }
+}
