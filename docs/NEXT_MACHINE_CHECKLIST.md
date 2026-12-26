@@ -26,16 +26,19 @@
 
 **미실행 사유**: 기존 작업 PC에 JDK(`java`) 및 Android SDK 미설치 (`app/build.gradle.kts`: `jvmToolchain(17)`, `compileSdk = 36`, `targetSdk = 36`, `minSdk = 24`).
 
-- [ ] **단위 테스트 및 디버그 빌드 실행**
+- [x] **단위 테스트 및 디버그 빌드 실행** (2026-12-26, OpenJDK 21.0.7 / Windows, **139/139 통과**, `assembleDebug` 성공)
   ```bash
   ./gradlew testDebugUnitTest assembleDebug
   ```
-- [ ] **신규/보강 테스트 클래스 통과 확인**
-  - `MultiFingerAggregatorTest` (`testSingleFingerMelanoma_neverDroppedByMajorityVote`)
-  - `PersonalizationCalibratorTest` (`testSafetyProtectedMelanoma_immuneToFeedbackThresholds`)
-  - `AccuracyRegressionTest` (`testVectorBiasCalibrationAndEntropy`, `testModelVersionProvider_parsesCalibrationJson`, `testResolveConditionThreshold_neverRaisesMelanoma`, `testHolisticEngine_ignoresInvalidAndWeightsConfidence`, `testGeminiFusion_forcesReferralOnMelanomaPrior`, `testPhaseC_koilonychiaAndMuehrckesMapping`, `testNailRoiDetector_largestComponentAndFallbacks`)
-  - `KitReaderTest` (`testGuideCropAndSinglePixelSpeckleRejected`)
-  - `VoiceNutrientAnalyzerTest` (`testAttachedAndPastTenseNegation`)
+  - 초기 실행 시 실패 3건 수정 완료:
+    - `NailFeatureExtractor.kt`: `isShinySelf`가 채도 높은 밝은 분홍색 손톱 픽셀까지 반사광으로 제외하던 문제 수정 (`gridS` 추가, `gridV > 0.95` 또는 `gridV > 0.85 && gridR > 195.0 && gridS < 0.18`)
+    - `SymptomNutrientEngine.kt`: `privativeMarkers`에 `" 안"` 추가, Rule 5에 `"햇빛을 못"`/`"햇빛 못"`/`"햇볕을 못"`/`"햇볕 못"` 추가, `localBefore`의 `"안 "`/`"못 "` 매칭을 `endsWith`로 제한
+- [x] **신규/보강 테스트 클래스 통과 확인** (16개 스위트 139개 테스트, 실패 0 / 오류 0 / 스킵 0)
+  - `MultiFingerAggregatorTest` (5/5, `testSingleFingerMelanoma_neverDroppedByMajorityVote`)
+  - `PersonalizationCalibratorTest` (5/5, `testSafetyProtectedMelanoma_immuneToFeedbackThresholds`)
+  - `AccuracyRegressionTest` (35/35, `testVectorBiasCalibrationAndEntropy`, `testModelVersionProvider_parsesCalibrationJson`, `testResolveConditionThreshold_neverRaisesMelanoma`, `testHolisticEngine_ignoresInvalidAndWeightsConfidence`, `testGeminiFusion_forcesReferralOnMelanomaPrior`, `testPhaseC_koilonychiaAndMuehrckesMapping`, `testNailRoiDetector_largestComponentAndFallbacks`)
+  - `KitReaderTest` (5/5, `testGuideCropAndSinglePixelSpeckleRejected`)
+  - `VoiceNutrientAnalyzerTest` (17/17, `testAttachedAndPastTenseNegation`)
 - [ ] **실단말 스모크 테스트**
   - [ ] `CameraScanScreen`: 심한 반사광(`> 0.18`) / 블러(`< 6.0`) 차단, `previewView.post` 기반 `ViewPort` 크롭 정렬, 매니큐어/비손톱 OOD 기각 동작 확인
   - [ ] `nail_roi_v1.tflite` + `model_v3.tflite` (3-crop TTA) 실단말 총 추론 지연(latency) 측정 및 메모리 누수/비트맵 recycle 점검

@@ -73,7 +73,7 @@ object SymptomNutrientEngine {
         ),
         // 5. 관절 통증 / 햇빛 부족 (tightened: removed bare "실내")
         SymptomRule(
-            keywords = listOf("관절", "뼈가 아", "뼈 약", "무릎", "햇빛", "허리 통증", "허리가 아", "등이 아", "골다공", "실내에만", "실내 활동", "야외 활동 부족", "햇볕"),
+            keywords = listOf("관절", "뼈가 아", "뼈 약", "무릎", "햇빛", "햇빛을 못", "햇빛 못", "허리 통증", "허리가 아", "등이 아", "골다공", "실내에만", "실내 활동", "야외 활동 부족", "햇볕", "햇볕을 못", "햇볕 못"),
             symptomLabel = "골밀도 유지 및 칼슘 흡수율 저하",
             nutrient = NutrientDetail(
                 name = "비타민 D & 칼슘",
@@ -218,7 +218,7 @@ object SymptomNutrientEngine {
 
     private val clauseSplitRegex = Regex("[,.;!?/]|\\s+(?:그리고|하지만|그런데|근데|반면)\\s+")
 
-    private val privativeMarkers = listOf("없", "못", "않", "안 ", "안되", "안돼", "안 좋", "떨어", "부족", "불량", "느리", "지연")
+    private val privativeMarkers = listOf("없", "못", "않", "안 ", " 안", "안되", "안돼", "안 좋", "떨어", "부족", "불량", "느리", "지연")
 
     internal fun isKeywordNegated(clause: String, keyword: String): Boolean {
         // Keywords that already encode symptomatic absence/impairment (e.g. "기력이 없", "소화가 잘 안", "잠을 못")
@@ -240,7 +240,9 @@ object SymptomNutrientEngine {
             !localAfter.contains("좋") && !localAfter.contains("되") && !localAfter.contains("돼")
 
         return hasAttachedNegationPrefix || negationTokens.any { neg ->
-            localAfter.contains(neg) || (neg in listOf("안 ", "못 ", "전혀") && localBefore.contains(neg))
+            localAfter.contains(neg) ||
+                (neg in listOf("안 ", "못 ") && localBefore.endsWith(neg)) ||
+                (neg == "전혀" && localBefore.contains(neg))
         }
     }
 

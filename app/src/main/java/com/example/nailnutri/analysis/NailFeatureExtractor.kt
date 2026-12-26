@@ -257,6 +257,7 @@ internal object NailFeatureExtractor {
         // 4. Extract nail/skin-masked pixels with CIE L*a*b* support
         val gridV = Array(yLen) { DoubleArray(xLen) }
         val gridR = Array(yLen) { DoubleArray(xLen) }
+        val gridS = Array(yLen) { DoubleArray(xLen) }
         val gridValid = Array(yLen) { BooleanArray(xLen) }
         val skinPixels = mutableListOf<Pair<Int, Int>>()
 
@@ -290,6 +291,7 @@ internal object NailFeatureExtractor {
                 if (isNailCandidate) {
                     gridV[j][i] = v
                     gridR[j][i] = r.toDouble()
+                    gridS[j][i] = s
                     gridValid[j][i] = true
                     skinPixels.add(Pair(i, j))
 
@@ -320,6 +322,7 @@ internal object NailFeatureExtractor {
             skinPixels.clear()
             for (row in gridV) row.fill(0.0)
             for (row in gridR) row.fill(0.0)
+            for (row in gridS) row.fill(0.0)
             for (row in gridValid) row.fill(false)
 
             for (j in 0 until yLen) {
@@ -338,6 +341,7 @@ internal object NailFeatureExtractor {
                     if (v >= skinVMin) {
                         gridV[j][i] = v
                         gridR[j][i] = r.toDouble()
+                        gridS[j][i] = s
                         gridValid[j][i] = true
                         skinPixels.add(Pair(i, j))
 
@@ -416,7 +420,9 @@ internal object NailFeatureExtractor {
                     gridValid[j - 1][i] && gridValid[j + 1][i] &&
                     gridValid[j][i - 1] && gridValid[j][i + 1]) {
 
-                    val isShinySelf = gridV[j][i] > 0.85 && gridR[j][i] > 195.0
+                    // Only exclude desaturated/blown-out specular glare, not well-lit pink nail ridges
+                    val isShinySelf = gridV[j][i] > 0.95 ||
+                        (gridV[j][i] > 0.85 && gridR[j][i] > 195.0 && gridS[j][i] < 0.18)
                     if (!isShinySelf) {
                         interior[j][i] = true
                     }
