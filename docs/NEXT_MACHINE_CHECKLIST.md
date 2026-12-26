@@ -39,10 +39,16 @@
   - `AccuracyRegressionTest` (35/35, `testVectorBiasCalibrationAndEntropy`, `testModelVersionProvider_parsesCalibrationJson`, `testResolveConditionThreshold_neverRaisesMelanoma`, `testHolisticEngine_ignoresInvalidAndWeightsConfidence`, `testGeminiFusion_forcesReferralOnMelanomaPrior`, `testPhaseC_koilonychiaAndMuehrckesMapping`, `testNailRoiDetector_largestComponentAndFallbacks`)
   - `KitReaderTest` (5/5, `testGuideCropAndSinglePixelSpeckleRejected`)
   - `VoiceNutrientAnalyzerTest` (17/17, `testAttachedAndPastTenseNegation`)
-- [ ] **실단말 스모크 테스트**
-  - [ ] `CameraScanScreen`: 심한 반사광(`> 0.18`) / 블러(`< 6.0`) 차단, `previewView.post` 기반 `ViewPort` 크롭 정렬, 매니큐어/비손톱 OOD 기각 동작 확인
-  - [ ] `nail_roi_v1.tflite` + `model_v3.tflite` (3-crop TTA) 실단말 총 추론 지연(latency) 측정 및 메모리 누수/비트맵 recycle 점검
-  - [ ] `LfaScanScreen` (가이드 영역 크롭 및 C-라인 단일 픽셀 노이즈 필터), `AnemiaScanScreen` (반사광 기각), `PpgScanScreen` (30초, SQI `0.35`), `SleepAudioScreen` (15초, 무호흡/코골이 필터)
+- [ ] **실단말 스모크 테스트** (`SM-A556S`, Android 17 / 2026-12-26)
+  - [ ] `CameraScanScreen`: 실촬영 반사광(`> 0.18`) / 블러(`< 6.0`) 차단, `previewView.post` 기반 `ViewPort` 크롭 정렬, 매니큐어/비손톱 OOD 기각 육안 확인 (가드 로직 단말 스모크 통과: `glareRatio=1.000`, `sharpness=0.00`)
+  - [x] `nail_roi_v1.tflite` + `model_v3.tflite` (3-crop TTA) 실단말 총 추론 지연(latency) 측정 및 메모리 누수/비트맵 recycle 점검 (`OnDeviceSmokeBenchmarkTest`, **2/2 통과**)
+    - **중대 버그 수정**: 기존 `app/libs/*.jar`만으로는 네이티브 `.so` (`libtensorflowlite_jni.so` 등)가 APK에 포함되지 않아 실단말에서 두 모델 모두 로드 실패(`roiLoaded=false`, `clsLoaded=false`)하던 문제를 `org.tensorflow:tensorflow-lite:2.17.0` 및 `tensorflow-lite-gpu:2.17.0` AAR 의존성으로 교체해 해결
+    - 로드 시간: `nail_roi_v1.tflite` `87 ms`, `model_v3.tflite` `81 ms`
+    - `nail_roi_v1.tflite`: cold `318 ms`, warm avg `217.1 ms` (min `208`, max `270`, `areaRatio=0.210`, `fallback=false`)
+    - `model_v3.tflite` (단일): cold `118 ms`, warm avg `53.7 ms` (min `49`, max `91`, top `Healthy_Nail 0.5727`)
+    - **2단계 E2E (ROI + 3-crop TTA)**: avg **`398.3 ms`** (min `379`, max `491`)
+    - **15회 반복 메모리 점검**: `nativeDeltaKB = +20.9 KB`, `javaDeltaKB = +24.5 KB`, `nativeNowMB = 92.93 MB` (누수/비트맵 오해제 없음)
+  - [ ] `LfaScanScreen` / `AnemiaScanScreen` / `PpgScanScreen` / `SleepAudioScreen` 실촬영·마이크 육안 검증 (단말 가드 로직 스모크 통과: LFA 단일 픽셀 노이즈 기각, 결막 과노출 기각, PPG 30초 노이즈 SQI 기각, 수면 오디오 15초 무음 기각)
 - [ ] **안전 임계값 정책 최종 점검**
   - 현재 `0.20f` 유지 권장(`split/test` 미크롭 ALM 재현율 `100%` 확인). 정상 오경보 피로를 줄이고자 할 때만 `NailClassifier.kt:496`과 `AccuracyRegressionTest.kt:73`의 `0.20f`를 `0.30f`로 함께 조정.
 

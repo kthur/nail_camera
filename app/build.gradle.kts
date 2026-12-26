@@ -19,6 +19,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -153,8 +154,9 @@ dependencies {
   // MediaPipe GenAI Tasks (Gemma)
   implementation(libs.mediapipe.tasks.genai)
 
-  // TFLite: Use pre-extracted classes.jar files from libs/ to bypass AGP 9.x manifest namespace conflicts
-  implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
+  // TFLite runtime + GPU delegate (includes native .so libs required on device)
+  implementation("org.tensorflow:tensorflow-lite:2.17.0")
+  implementation("org.tensorflow:tensorflow-lite-gpu:2.17.0")
 
 // The guice dependency pulled by TFLite requires minSdk 26
 configurations.all {
