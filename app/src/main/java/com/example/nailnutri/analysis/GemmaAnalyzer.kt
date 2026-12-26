@@ -9,6 +9,7 @@ import com.example.nailnutri.data.SeverityLevel
 import com.example.nailnutri.data.SufficientNutrientDetail
 import com.example.nailnutri.util.DateUtils
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -69,7 +70,6 @@ object GemmaAnalyzer {
         val options = LlmInference.LlmInferenceOptions.builder()
             .setModelPath(modelPath)
             .setMaxTokens(1024)
-            .setTemperature(0.2f)
             .build()
 
         val inference = LlmInference.createFromOptions(context.applicationContext, options)
@@ -120,7 +120,13 @@ object GemmaAnalyzer {
 
         try {
             val llm = getLlmInference(context, modelPath)
-            val responseText = llm.generateResponse(prompt)
+            val sessionOptions = LlmInferenceSession.LlmInferenceSessionOptions.builder()
+                .setTemperature(0.2f)
+                .build()
+            val responseText = LlmInferenceSession.createFromOptions(llm, sessionOptions).use { session ->
+                session.addQueryChunk(prompt)
+                session.generateResponse()
+            }
             if (responseText.isNullOrBlank()) {
                 throw Exception("Received empty response from Gemma model.")
             }
